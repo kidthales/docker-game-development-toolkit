@@ -384,6 +384,141 @@ assert_trivy_platform_steps() {
 	' "$workflow_file" || fail "build.yml must set TRIVY_PLATFORM: \${{ matrix.platform }} inside both Trivy scanner steps' env blocks"
 }
 
+test_trivy_platform_steps_boundaries() {
+	local rc
+	# shellcheck disable=SC2016
+	local trivy_expr='TRIVY_PLATFORM: ${{ matrix.platform }}'
+
+	assert_trivy_fixture_fails() {
+		local name="$1" expected_err="$2" msg="$3"
+		local fixture="$TEST_TMP/${name}.yml"
+		local errfile="$TEST_TMP/${name}.err"
+		local status=0
+		cat > "$fixture"
+		( assert_trivy_platform_steps "$fixture" ) 2>"$errfile" || status=$?
+		assert_eq "1" "$status" "$msg"
+		grep -Fq "$expected_err" "$errfile" \
+			|| fail "$msg: expected stderr to contain '$expected_err'"
+	}
+
+	# Negative: commented # TRIVY_PLATFORM line must not satisfy count
+	printf '%s\n' \
+		'jobs:' \
+		'  build-gdtk:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk)' \
+		'        env:' \
+		"          # $trivy_expr" \
+		'  build-gdtk-non-free:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk-non-free)' \
+		'        env:' \
+		"          $trivy_expr" \
+		| assert_trivy_fixture_fails "trivy_commented" "expected '2', got '1'" \
+			"commented # TRIVY_PLATFORM line must fail closed"
+
+	# Negative: 2/0 target imbalance (2 in gdtk, 0 in gdtk-non-free) must fail closed
+	printf '%s\n' \
+		'jobs:' \
+		'  build-gdtk:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk)' \
+		'        env:' \
+		"          $trivy_expr" \
+		"          $trivy_expr" \
+		'  build-gdtk-non-free:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk-non-free)' \
+		'        with:' \
+		'          image-ref: test' \
+		| assert_trivy_fixture_fails "trivy_imbalance" "inside both Trivy scanner steps' env blocks" \
+			"2/0 target imbalance must fail closed"
+
+	# Negative: TRIVY_PLATFORM placed under with: instead of env: must fail closed
+	printf '%s\n' \
+		'jobs:' \
+		'  build-gdtk:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk)' \
+		'        with:' \
+		"          $trivy_expr" \
+		'        env:' \
+		'          OTHER_VAR: value' \
+		'  build-gdtk-non-free:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk-non-free)' \
+		'        env:' \
+		"          $trivy_expr" \
+		| assert_trivy_fixture_fails "trivy_with" "inside both Trivy scanner steps' env blocks" \
+			"TRIVY_PLATFORM under with: must fail closed"
+
+	# Negative: TRIVY_PLATFORM in trailing unnamed - uses: step must fail closed
+	printf '%s\n' \
+		'jobs:' \
+		'  build-gdtk:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk)' \
+		'        uses: aquasecurity/trivy-action@v0.35.0' \
+		'      - uses: actions/upload-artifact@v4' \
+		'        env:' \
+		"          $trivy_expr" \
+		'  build-gdtk-non-free:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk-non-free)' \
+		'        env:' \
+		"          $trivy_expr" \
+		| assert_trivy_fixture_fails "trivy_trailing_uses" "inside both Trivy scanner steps' env blocks" \
+			"TRIVY_PLATFORM in trailing unnamed - uses: step must fail closed"
+
+	# Negative: TRIVY_PLATFORM in subsequent job block must fail closed
+	printf '%s\n' \
+		'jobs:' \
+		'  build-gdtk:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk)' \
+		'        uses: aquasecurity/trivy-action@v0.35.0' \
+		'  merge-gdtk:' \
+		'    steps:' \
+		'      - name: Merge manifests' \
+		'        env:' \
+		"          $trivy_expr" \
+		'  build-gdtk-non-free:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk-non-free)' \
+		'        env:' \
+		"          $trivy_expr" \
+		| assert_trivy_fixture_fails "trivy_next_job" "inside both Trivy scanner steps' env blocks" \
+			"TRIVY_PLATFORM in subsequent job block must fail closed"
+
+	# Positive boundary: valid per-step env blocks with surrounding with:/uses:/jobs must pass
+	printf '%s\n' \
+		'jobs:' \
+		'  build-gdtk:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk)' \
+		'        uses: aquasecurity/trivy-action@v0.35.0' \
+		'        env:' \
+		"          $trivy_expr" \
+		'        with:' \
+		'          image-ref: test' \
+		'      - uses: actions/upload-artifact@v4' \
+		'  merge-gdtk:' \
+		'    steps:' \
+		'      - name: Merge manifests' \
+		'  build-gdtk-non-free:' \
+		'    steps:' \
+		'      - name: Run Trivy Vulnerability Scanner (gdtk-non-free)' \
+		'        with:' \
+		'          image-ref: test-non-free' \
+		'        env:' \
+		"          $trivy_expr" \
+		> "$TEST_TMP/build.trivy_valid.yml"
+	rc=0
+	( assert_trivy_platform_steps "$TEST_TMP/build.trivy_valid.yml" ) 2>"$TEST_TMP/trivy_valid.err" || rc=$?
+	assert_eq "0" "$rc" "valid per-step TRIVY_PLATFORM env blocks must pass"
+	[ ! -s "$TEST_TMP/trivy_valid.err" ] || fail "valid TRIVY_PLATFORM fixture must not write to stderr"
+}
+
 # 5. dependabot.yml LTS ignore rules, build.yml least-privilege/Trivy, Dockerfile hygiene, .gitignore
 test_repo_governance_invariants() {
 	local dep="$REPO_ROOT/.github/dependabot.yml"
@@ -756,6 +891,7 @@ test_tiled_wrapper
 test_taskfile_contracts
 test_clean_workflow_tags
 test_repo_governance_invariants
+test_trivy_platform_steps_boundaries
 test_dockerfile_tmp_prune_counts_boundaries
 test_release_bom_extraction
 test_notify_result_precedence
