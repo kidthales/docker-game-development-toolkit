@@ -305,6 +305,36 @@ test_repo_governance_invariants() {
 	# shellcheck disable=SC2016
 	grep -Fq "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$build" \
 		|| fail "build.yml concurrency cancel-in-progress must only cancel pull_request runs"
+	# Positive & negative: merge-gdtk and merge-gdtk-non-free must scope concurrency by github.ref with cancel-in-progress: false
+	# shellcheck disable=SC2016
+	grep -Fq 'group: ${{ github.workflow }}-merge-gdtk-${{ github.ref }}' "$build" \
+		|| fail "build.yml merge-gdtk concurrency group must scope by github.ref"
+	# shellcheck disable=SC2016
+	grep -Fq 'group: ${{ github.workflow }}-merge-gdtk-non-free-${{ github.ref }}' "$build" \
+		|| fail "build.yml merge-gdtk-non-free concurrency group must scope by github.ref"
+	# shellcheck disable=SC2016
+	awk '
+		/^  merge-gdtk(-non-free)?:/ { job=$1; sub(/:$/, "", job); in_job=1; in_conc=0; next }
+		in_job && /^  [A-Za-z0-9_-]+:/ { in_job=0; in_conc=0 }
+		in_job && /^    concurrency:/ { in_conc=1; next }
+		in_conc && /^    [A-Za-z0-9_-]+:/ { in_conc=0 }
+		in_conc && /group:/ {
+			if (job == "merge-gdtk" && $0 ~ /group: \$\{\{ github\.workflow \}\}-merge-gdtk-\$\{\{ github\.ref \}\}[[:space:]]*$/) grp_free=1
+			else if (job == "merge-gdtk-non-free" && $0 ~ /group: \$\{\{ github\.workflow \}\}-merge-gdtk-non-free-\$\{\{ github\.ref \}\}[[:space:]]*$/) grp_nonfree=1
+			else bad=1
+		}
+		in_conc && /cancel-in-progress: false[[:space:]]*$/ {
+			if (job == "merge-gdtk") cip_free=1
+			if (job == "merge-gdtk-non-free") cip_nonfree=1
+		}
+		END {
+			if (bad || !grp_free || !grp_nonfree || !cip_free || !cip_nonfree) exit 1
+		}
+	' "$build" || fail "build.yml merge-gdtk and merge-gdtk-non-free concurrency blocks must scope group by github.ref with cancel-in-progress: false"
+	# shellcheck disable=SC2016
+	if grep -E '^[[:space:]]*group:.*merge-gdtk' "$build" | grep -vqE '\$\{\{[[:space:]]*github\.ref[[:space:]]*\}\}'; then
+		fail "build.yml must not use un-scoped merge concurrency groups"
+	fi
 	if grep -qE '(image-ref:|gdtk(-non-free)?\.tags=).*(:latest|latest})' "$build"; then
 		fail "build.yml bake tags and Trivy image-ref must not target mutable :latest"
 	fi

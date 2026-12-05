@@ -122,7 +122,7 @@ jobs:
     needs: build-gdtk
     if: github.event_name != 'pull_request'
     concurrency:
-      group: ${{ github.workflow }}-merge-gdtk
+      group: ${{ github.workflow }}-merge-gdtk-${{ github.ref }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
@@ -219,7 +219,7 @@ jobs:
     needs: build-gdtk-non-free
     if: github.event_name != 'pull_request'
     concurrency:
-      group: ${{ github.workflow }}-merge-gdtk-non-free
+      group: ${{ github.workflow }}-merge-gdtk-non-free-${{ github.ref }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
