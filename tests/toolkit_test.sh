@@ -383,12 +383,12 @@ test_repo_governance_invariants() {
 	assert_eq "2" "$(grep -c '\*\.platform=\${{ matrix\.platform }}' "$build")" \
 		"build.yml must pass *.platform=\${{ matrix.platform }} for both bake jobs"
 	# shellcheck disable=SC2016
-	assert_eq "2" "$(grep -c 'TRIVY_PLATFORM: \${{ matrix\.platform }}' "$build")" \
+	assert_eq "2" "$(grep -cE '^[[:space:]]*TRIVY_PLATFORM: \$\{\{ matrix\.platform \}\}[[:space:]]*$' "$build")" \
 		"build.yml must set TRIVY_PLATFORM: \${{ matrix.platform }} for both Trivy scan steps"
 	awk '
 		/- name: Run Trivy Vulnerability Scanner \(gdtk(-non-free)?\)/ { in_trivy=1; next }
 		in_trivy && /^[[:space:]]*- name:/ { in_trivy=0 }
-		in_trivy && /TRIVY_PLATFORM: \$\{\{ matrix\.platform \}\}/ { count++ }
+		in_trivy && /^[[:space:]]*TRIVY_PLATFORM: \$\{\{ matrix\.platform \}\}[[:space:]]*$/ { count++ }
 		END { if (count != 2) exit 1 }
 	' "$build" || fail "build.yml must set TRIVY_PLATFORM: \${{ matrix.platform }} inside both Trivy scanner steps"
 	assert_eq "2" "$(grep -c 'docker buildx imagetools create' "$build")" \
