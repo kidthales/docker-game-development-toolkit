@@ -252,6 +252,34 @@ test_clean_workflow_tags() {
 	done
 }
 
+assert_dockerfile_tmp_prune_counts() {
+	local dockerfile="$1"
+	local toolkit_count nonfree_count
+	read -r toolkit_count nonfree_count < <(awk '
+		/^[[:space:]]*#/ { next }
+		/^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]/ {
+			stage = ""
+			n = split($0, fields, /[[:space:]]+/)
+			for (i = 1; i < n; i++) {
+				if (tolower(fields[i]) == "as") {
+					stage = fields[i + 1]
+				}
+			}
+			next
+		}
+		index($0, "find /tmp -mindepth 1 -maxdepth 1 ! -name runtime-root -exec rm -rf {} +") > 0 {
+			if (stage == "toolkit") toolkit_count++
+			else if (stage == "non-free") nonfree_count++
+		}
+		END { printf "%d %d\n", toolkit_count + 0, nonfree_count + 0 }
+	' "$dockerfile")
+
+	assert_eq "2" "$toolkit_count" \
+		"Dockerfile toolkit stage must prune /tmp in both cleanup steps"
+	assert_eq "2" "$nonfree_count" \
+		"Dockerfile non-free stage must prune /tmp in both cleanup steps"
+}
+
 # 5. dependabot.yml LTS ignore rules, build.yml least-privilege/Trivy, Dockerfile hygiene, .gitignore
 test_repo_governance_invariants() {
 	local dep="$REPO_ROOT/.github/dependabot.yml"
@@ -387,8 +415,7 @@ test_repo_governance_invariants() {
 	if grep -q '/root/\.npm' "$REPO_ROOT/Dockerfile"; then
 		fail "Dockerfile should not contain dead rm -rf /root/.npm when HOME=/tmp"
 	fi
-	assert_eq "4" "$(grep -c 'find /tmp -mindepth 1 -maxdepth 1 ! -name runtime-root -exec rm -rf {} +' "$REPO_ROOT/Dockerfile")" \
-		"Dockerfile must prune /tmp in all 4 cleanup steps across toolkit and non-free stages"
+	assert_dockerfile_tmp_prune_counts "$REPO_ROOT/Dockerfile"
 
 	grep -qx '\.ci-local/' "$REPO_ROOT/.gitignore" \
 		|| fail ".gitignore must ignore .ci-local/"
