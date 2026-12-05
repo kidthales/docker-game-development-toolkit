@@ -519,11 +519,121 @@ test_release_bom_extraction() {
 	[ "$rc" -ne 0 ] || fail "jq -er must fail when tiled_version is empty"
 }
 
+# 7. notify job needs.*.result precedence (failure > cancelled > success, skipped non-failing)
+test_notify_result_precedence() {
+	local build="$REPO_ROOT/.github/workflows/build.yml"
+
+	# Verify notify runs unconditionally and depends on every other top-level job in build.yml
+	awk '
+		/^jobs:/ { in_jobs=1; next }
+		in_jobs && /^  [A-Za-z0-9_-]+:/ {
+			job=$1; sub(/:$/, "", job)
+			if (job != "notify") all_jobs[job]=1
+			in_notify=(job == "notify")
+			next
+		}
+		in_notify && /^[[:space:]]*needs:[[:space:]]*\[/ {
+			line=$0
+			sub(/^.*\[/, "", line)
+			sub(/\].*$/, "", line)
+			n=split(line, arr, ",")
+			for (i=1; i<=n; i++) {
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "", arr[i])
+				if (arr[i] != "") needed[arr[i]]=1
+			}
+			has_needs=1
+		}
+		in_notify && /^[[:space:]]*if:[[:space:]]*always\(\)[[:space:]]*$/ { has_always=1 }
+		END {
+			if (!has_needs || !has_always) exit 1
+			for (j in all_jobs) {
+				if (!(j in needed)) exit 1
+			}
+		}
+	' "$build" || fail "build.yml notify job must set if: always() and include all upstream jobs in needs"
+
+	# Extract JOB_STATUS expression from notify job
+	local raw_expr
+	# shellcheck disable=SC2016
+	raw_expr="$(awk '
+		/^  notify:/ { in_notify=1; next }
+		in_notify && /^  [A-Za-z0-9_-]+:/ { in_notify=0 }
+		in_notify && /^[[:space:]]*JOB_STATUS:[[:space:]]*\$\{\{/ {
+			line=$0
+			sub(/^[[:space:]]*JOB_STATUS:[[:space:]]*\$\{\{[[:space:]]*/, "", line)
+			sub(/[[:space:]]*\}\}[[:space:]]*$/, "", line)
+			print line
+			exit
+		}
+	' "$build")"
+	[ -n "$raw_expr" ] || fail "build.yml notify job missing JOB_STATUS expression"
+
+	# Negative: JOB_STATUS must not classify skipped as failure or cancelled, and must enforce failure > cancelled > success
+	if printf '%s\n' "$raw_expr" | grep -Fq 'skipped'; then
+		fail "build.yml notify JOB_STATUS must treat skipped upstream jobs as non-failing"
+	fi
+	# shellcheck disable=SC2016
+	assert_eq \
+		"contains(needs.*.result, 'failure') && 'failure' || (contains(needs.*.result, 'cancelled') && 'cancelled' || 'success')" \
+		"$raw_expr" \
+		"build.yml notify JOB_STATUS must enforce failure > cancelled > success precedence"
+
+	# Verify shell status mapping handles success, failure, and cancelled cleanly
+	awk '
+		/^  notify:/ { in_notify=1; next }
+		in_notify && /^  [A-Za-z0-9_-]+:/ { in_notify=0 }
+		in_notify && /if \[ "\$JOB_STATUS" = "success" \]/ { has_success=1 }
+		in_notify && /elif \[ "\$JOB_STATUS" = "failure" \]/ { has_failure=1 }
+		in_notify && /TITLE="CI Build Cancelled:/ { has_cancelled=1 }
+		END { if (!has_success || !has_failure || !has_cancelled) exit 1 }
+	' "$build" || fail "build.yml notify script must handle success, failure, and cancelled JOB_STATUS values"
+
+	# Translate extracted expression into a safe bash boolean evaluator and test truth-table cases
+	local eval_expr
+	eval_expr="$(printf '%s\n' "$raw_expr" | sed -E \
+		-e "s/contains\(needs\.\*\.result, '([a-z]+)'\)/has_result \1/g" \
+		-e "s/'([a-z]+)'/printf '%s' '\1'/g")"
+
+	eval_notify_status() {
+		local results="$1"
+		RESULTS="$results" bash -c "
+			has_result() {
+				local target=\"\$1\" item
+				for item in \$RESULTS; do
+					[ \"\$item\" = \"\$target\" ] && return 0
+				done
+				return 1
+			}
+			$eval_expr
+		"
+	}
+
+	assert_eq "success" "$(eval_notify_status "success success success success success success")" \
+		"notify must report success when all jobs succeed"
+	assert_eq "success" "$(eval_notify_status "success success skipped success skipped skipped")" \
+		"notify must treat skipped merge/release-bom jobs on trusted PR as success"
+	assert_eq "success" "$(eval_notify_status "success success skipped skipped skipped skipped")" \
+		"notify must treat skipped non-free/merge/release-bom jobs on untrusted PR as success"
+	assert_eq "success" "$(eval_notify_status "success success success success success skipped")" \
+		"notify must treat skipped release-bom on main push as success"
+	assert_eq "success" "$(eval_notify_status "skipped skipped skipped skipped skipped skipped")" \
+		"notify boundary: all-skipped upstream jobs must remain non-failing (success)"
+	assert_eq "cancelled" "$(eval_notify_status "success cancelled skipped success skipped skipped")" \
+		"notify must report cancelled when any job is cancelled and none failed"
+	assert_eq "failure" "$(eval_notify_status "failure skipped skipped skipped skipped skipped")" \
+		"notify must report failure when lint fails and downstream jobs are skipped"
+	assert_eq "failure" "$(eval_notify_status "success failure skipped cancelled skipped skipped")" \
+		"notify must prioritize failure over cancelled and skipped"
+	assert_eq "failure" "$(eval_notify_status "cancelled success skipped failure skipped skipped")" \
+		"notify must prioritize failure over cancelled regardless of job order"
+}
+
 test_ldd_not_found_guard
 test_tiled_wrapper
 test_taskfile_contracts
 test_clean_workflow_tags
 test_repo_governance_invariants
 test_release_bom_extraction
+test_notify_result_precedence
 
 printf 'PASS: all toolkit unit and boundary tests succeeded\n'
