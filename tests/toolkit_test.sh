@@ -240,13 +240,13 @@ test_clean_workflow_tags() {
 
 	local tag
 	for tag in "latest" "1.0.0" "v1.2.3" "2026.11.0" "v2026.11.0-rc1"; do
-		if ! printf '%s\n' "$tag" | grep -Eq "$pattern"; then
+		if ! grep -Eq "$pattern" <<< "$tag"; then
 			fail "clean.yml exclude-tags should retain release/latest tag '$tag'"
 		fi
 	done
 
 	for tag in "sha-5a36b5d" "sha-5a36b5d-amd64" "sha-5a36b5d-arm64" "pr-59" "dev" "latest-dev" "v1.2" "1.2" ""; do
-		if printf '%s\n' "$tag" | grep -Eq "$pattern"; then
+		if grep -Eq "$pattern" <<< "$tag"; then
 			fail "clean.yml exclude-tags must not protect ephemeral tag '$tag'"
 		fi
 	done
@@ -332,7 +332,7 @@ test_repo_governance_invariants() {
 		}
 	' "$build" || fail "build.yml merge-gdtk and merge-gdtk-non-free concurrency blocks must scope group by github.ref with cancel-in-progress: false"
 	# shellcheck disable=SC2016
-	if grep -E '^[[:space:]]*group:.*merge-gdtk' "$build" | grep -vqE '\$\{\{[[:space:]]*github\.ref[[:space:]]*\}\}'; then
+	if grep -vqE '\$\{\{[[:space:]]*github\.ref[[:space:]]*\}\}' < <(grep -E '^[[:space:]]*group:.*merge-gdtk' "$build"); then
 		fail "build.yml must not use un-scoped merge concurrency groups"
 	fi
 	if grep -qE '(image-ref:|gdtk(-non-free)?\.tags=).*(:latest|latest})' "$build"; then
@@ -569,7 +569,7 @@ test_notify_result_precedence() {
 	[ -n "$raw_expr" ] || fail "build.yml notify job missing JOB_STATUS expression"
 
 	# Negative: JOB_STATUS must not classify skipped as failure or cancelled, and must enforce failure > cancelled > success
-	if printf '%s\n' "$raw_expr" | grep -Fq 'skipped'; then
+	if grep -Fq 'skipped' <<< "$raw_expr"; then
 		fail "build.yml notify JOB_STATUS must treat skipped upstream jobs as non-failing"
 	fi
 	# shellcheck disable=SC2016
