@@ -75,7 +75,7 @@ function Write-CiGateSummary {
         $v = "$($Results[$k])".ToUpperInvariant()
         Write-Host "  [${k}: $v]"
         if ($DegradedGates -contains $k) {
-            Write-Host "    -> degraded mode: private non-free bake check skipped (unauthenticated GHCR)" -ForegroundColor Yellow
+            Write-Host "    -> degraded mode: lint:bake target 'gdtk-non-free' skipped (unauthenticated GHCR)" -ForegroundColor Yellow
         }
     }
 }
@@ -361,7 +361,7 @@ try {
 
         if ($gate2Degraded) {
             $GateResults["gate2_task_lint"] = "pass-degraded"
-            Write-Pass "task lint passed (degraded: non-free bake skipped due to unauthenticated private GHCR)." $StepTimer
+            Write-Pass "task lint passed (degraded: lint:bake target 'gdtk-non-free' skipped due to unauthenticated private GHCR)." $StepTimer
         } else {
             $GateResults["gate2_task_lint"] = "pass"
             Write-Pass "task lint passed." $StepTimer

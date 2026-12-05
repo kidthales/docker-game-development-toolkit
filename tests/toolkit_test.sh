@@ -240,13 +240,13 @@ test_clean_workflow_tags() {
 
 	local tag
 	for tag in "latest" "1.0.0" "v1.2.3" "2026.11.0" "v2026.11.0-rc1"; do
-		if ! printf '%s\n' "$tag" | grep -Eq "$pattern"; then
+		if ! grep -Eq "$pattern" <<< "$tag"; then
 			fail "clean.yml exclude-tags should retain release/latest tag '$tag'"
 		fi
 	done
 
 	for tag in "sha-5a36b5d" "sha-5a36b5d-amd64" "sha-5a36b5d-arm64" "pr-59" "dev" "latest-dev" "v1.2" "1.2" ""; do
-		if printf '%s\n' "$tag" | grep -Eq "$pattern"; then
+		if grep -Eq "$pattern" <<< "$tag"; then
 			fail "clean.yml exclude-tags must not protect ephemeral tag '$tag'"
 		fi
 	done
@@ -305,6 +305,36 @@ test_repo_governance_invariants() {
 	# shellcheck disable=SC2016
 	grep -Fq "cancel-in-progress: \${{ github.event_name == 'pull_request' }}" "$build" \
 		|| fail "build.yml concurrency cancel-in-progress must only cancel pull_request runs"
+	# Positive & negative: merge-gdtk and merge-gdtk-non-free must scope concurrency by github.ref with cancel-in-progress: false
+	# shellcheck disable=SC2016
+	grep -Fq 'group: ${{ github.workflow }}-merge-gdtk-${{ github.ref }}' "$build" \
+		|| fail "build.yml merge-gdtk concurrency group must scope by github.ref"
+	# shellcheck disable=SC2016
+	grep -Fq 'group: ${{ github.workflow }}-merge-gdtk-non-free-${{ github.ref }}' "$build" \
+		|| fail "build.yml merge-gdtk-non-free concurrency group must scope by github.ref"
+	# shellcheck disable=SC2016
+	awk '
+		/^  merge-gdtk(-non-free)?:/ { job=$1; sub(/:$/, "", job); in_job=1; in_conc=0; next }
+		in_job && /^  [A-Za-z0-9_-]+:/ { in_job=0; in_conc=0 }
+		in_job && /^    concurrency:/ { in_conc=1; next }
+		in_conc && /^    [A-Za-z0-9_-]+:/ { in_conc=0 }
+		in_conc && /group:/ {
+			if (job == "merge-gdtk" && $0 ~ /group: \$\{\{ github\.workflow \}\}-merge-gdtk-\$\{\{ github\.ref \}\}[[:space:]]*$/) grp_free=1
+			else if (job == "merge-gdtk-non-free" && $0 ~ /group: \$\{\{ github\.workflow \}\}-merge-gdtk-non-free-\$\{\{ github\.ref \}\}[[:space:]]*$/) grp_nonfree=1
+			else bad=1
+		}
+		in_conc && /cancel-in-progress: false[[:space:]]*$/ {
+			if (job == "merge-gdtk") cip_free=1
+			if (job == "merge-gdtk-non-free") cip_nonfree=1
+		}
+		END {
+			if (bad || !grp_free || !grp_nonfree || !cip_free || !cip_nonfree) exit 1
+		}
+	' "$build" || fail "build.yml merge-gdtk and merge-gdtk-non-free concurrency blocks must scope group by github.ref with cancel-in-progress: false"
+	# shellcheck disable=SC2016
+	if grep -vqE '\$\{\{[[:space:]]*github\.ref[[:space:]]*\}\}' < <(grep -E '^[[:space:]]*group:.*merge-gdtk' "$build"); then
+		fail "build.yml must not use un-scoped merge concurrency groups"
+	fi
 	if grep -qE '(image-ref:|gdtk(-non-free)?\.tags=).*(:latest|latest})' "$build"; then
 		fail "build.yml bake tags and Trivy image-ref must not target mutable :latest"
 	fi
@@ -381,6 +411,15 @@ test_repo_governance_invariants() {
 	# Negative / boundary: degraded Gate 2 must record pass-degraded rather than undegraded pass
 	grep -Fq '"pass-degraded"' "$ci_local" \
 		|| fail "scripts/ci-local.ps1 must record pass-degraded when Gate 2 falls back locally"
+	awk '
+		/^function Write-CiGateSummary / { in_summary=1; next }
+		in_summary && /^}/ { in_summary=0 }
+		in_summary && /\$DegradedGates -contains/ { in_degraded=1; next }
+		in_degraded && /lint:bake/ && /gdtk-non-free/ { summary_ok=1 }
+		/\$GateResults\["gate2_task_lint"\] = "pass-degraded"/ { in_gate2_deg=1; next }
+		in_gate2_deg && /Write-Pass/ && /lint:bake/ && /gdtk-non-free/ { gate2_ok=1; in_gate2_deg=0 }
+		END { if (!summary_ok || !gate2_ok) exit 1 }
+	' "$ci_local" || fail "scripts/ci-local.ps1 degraded summary and Gate 2 output must name skipped lint:bake target gdtk-non-free"
 	# Negative / boundary: -CI mode must fail closed if ignored fingerprint entries exceed MaxIgnoredFiles
 	# shellcheck disable=SC2016
 	grep -Fq 'if ($IsCI -and $skippedByCount -gt 0)' "$ci_local" \
@@ -480,11 +519,121 @@ test_release_bom_extraction() {
 	[ "$rc" -ne 0 ] || fail "jq -er must fail when tiled_version is empty"
 }
 
+# 7. notify job needs.*.result precedence (failure > cancelled > success, skipped non-failing)
+test_notify_result_precedence() {
+	local build="$REPO_ROOT/.github/workflows/build.yml"
+
+	# Verify notify runs unconditionally and depends on every other top-level job in build.yml
+	awk '
+		/^jobs:/ { in_jobs=1; next }
+		in_jobs && /^  [A-Za-z0-9_-]+:/ {
+			job=$1; sub(/:$/, "", job)
+			if (job != "notify") all_jobs[job]=1
+			in_notify=(job == "notify")
+			next
+		}
+		in_notify && /^[[:space:]]*needs:[[:space:]]*\[/ {
+			line=$0
+			sub(/^.*\[/, "", line)
+			sub(/\].*$/, "", line)
+			n=split(line, arr, ",")
+			for (i=1; i<=n; i++) {
+				gsub(/^[[:space:]]+|[[:space:]]+$/, "", arr[i])
+				if (arr[i] != "") needed[arr[i]]=1
+			}
+			has_needs=1
+		}
+		in_notify && /^[[:space:]]*if:[[:space:]]*always\(\)[[:space:]]*$/ { has_always=1 }
+		END {
+			if (!has_needs || !has_always) exit 1
+			for (j in all_jobs) {
+				if (!(j in needed)) exit 1
+			}
+		}
+	' "$build" || fail "build.yml notify job must set if: always() and include all upstream jobs in needs"
+
+	# Extract JOB_STATUS expression from notify job
+	local raw_expr
+	# shellcheck disable=SC2016
+	raw_expr="$(awk '
+		/^  notify:/ { in_notify=1; next }
+		in_notify && /^  [A-Za-z0-9_-]+:/ { in_notify=0 }
+		in_notify && /^[[:space:]]*JOB_STATUS:[[:space:]]*\$\{\{/ {
+			line=$0
+			sub(/^[[:space:]]*JOB_STATUS:[[:space:]]*\$\{\{[[:space:]]*/, "", line)
+			sub(/[[:space:]]*\}\}[[:space:]]*$/, "", line)
+			print line
+			exit
+		}
+	' "$build")"
+	[ -n "$raw_expr" ] || fail "build.yml notify job missing JOB_STATUS expression"
+
+	# Negative: JOB_STATUS must not classify skipped as failure or cancelled, and must enforce failure > cancelled > success
+	if grep -Fq 'skipped' <<< "$raw_expr"; then
+		fail "build.yml notify JOB_STATUS must treat skipped upstream jobs as non-failing"
+	fi
+	# shellcheck disable=SC2016
+	assert_eq \
+		"contains(needs.*.result, 'failure') && 'failure' || (contains(needs.*.result, 'cancelled') && 'cancelled' || 'success')" \
+		"$raw_expr" \
+		"build.yml notify JOB_STATUS must enforce failure > cancelled > success precedence"
+
+	# Verify shell status mapping handles success, failure, and cancelled cleanly
+	awk '
+		/^  notify:/ { in_notify=1; next }
+		in_notify && /^  [A-Za-z0-9_-]+:/ { in_notify=0 }
+		in_notify && /if \[ "\$JOB_STATUS" = "success" \]/ { has_success=1 }
+		in_notify && /elif \[ "\$JOB_STATUS" = "failure" \]/ { has_failure=1 }
+		in_notify && /TITLE="CI Build Cancelled:/ { has_cancelled=1 }
+		END { if (!has_success || !has_failure || !has_cancelled) exit 1 }
+	' "$build" || fail "build.yml notify script must handle success, failure, and cancelled JOB_STATUS values"
+
+	# Translate extracted expression into a safe bash boolean evaluator and test truth-table cases
+	local eval_expr
+	eval_expr="$(printf '%s\n' "$raw_expr" | sed -E \
+		-e "s/contains\(needs\.\*\.result, '([a-z]+)'\)/has_result \1/g" \
+		-e "s/'([a-z]+)'/printf '%s' '\1'/g")"
+
+	eval_notify_status() {
+		local results="$1"
+		RESULTS="$results" bash -c "
+			has_result() {
+				local target=\"\$1\" item
+				for item in \$RESULTS; do
+					[ \"\$item\" = \"\$target\" ] && return 0
+				done
+				return 1
+			}
+			$eval_expr
+		"
+	}
+
+	assert_eq "success" "$(eval_notify_status "success success success success success success")" \
+		"notify must report success when all jobs succeed"
+	assert_eq "success" "$(eval_notify_status "success success skipped success skipped skipped")" \
+		"notify must treat skipped merge/release-bom jobs on trusted PR as success"
+	assert_eq "success" "$(eval_notify_status "success success skipped skipped skipped skipped")" \
+		"notify must treat skipped non-free/merge/release-bom jobs on untrusted PR as success"
+	assert_eq "success" "$(eval_notify_status "success success success success success skipped")" \
+		"notify must treat skipped release-bom on main push as success"
+	assert_eq "success" "$(eval_notify_status "skipped skipped skipped skipped skipped skipped")" \
+		"notify boundary: all-skipped upstream jobs must remain non-failing (success)"
+	assert_eq "cancelled" "$(eval_notify_status "success cancelled skipped success skipped skipped")" \
+		"notify must report cancelled when any job is cancelled and none failed"
+	assert_eq "failure" "$(eval_notify_status "failure skipped skipped skipped skipped skipped")" \
+		"notify must report failure when lint fails and downstream jobs are skipped"
+	assert_eq "failure" "$(eval_notify_status "success failure skipped cancelled skipped skipped")" \
+		"notify must prioritize failure over cancelled and skipped"
+	assert_eq "failure" "$(eval_notify_status "cancelled success skipped failure skipped skipped")" \
+		"notify must prioritize failure over cancelled regardless of job order"
+}
+
 test_ldd_not_found_guard
 test_tiled_wrapper
 test_taskfile_contracts
 test_clean_workflow_tags
 test_repo_governance_invariants
 test_release_bom_extraction
+test_notify_result_precedence
 
 printf 'PASS: all toolkit unit and boundary tests succeeded\n'
