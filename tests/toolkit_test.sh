@@ -346,6 +346,44 @@ test_dockerfile_tmp_prune_counts_boundaries() {
 	[ ! -s "$TEST_TMP/prune_valid_comments.err" ] || fail "valid commented Dockerfile fixture must not write to stderr"
 }
 
+assert_trivy_platform_steps() {
+	local workflow_file="$1"
+	# shellcheck disable=SC2016
+	assert_eq "2" "$(grep -cE '^[[:space:]]*TRIVY_PLATFORM: \$\{\{ matrix\.platform \}\}[[:space:]]*$' "$workflow_file" || true)" \
+		"build.yml must set TRIVY_PLATFORM: \${{ matrix.platform }} for both Trivy scan steps"
+	awk '
+		/^[[:space:]]*- name: Run Trivy Vulnerability Scanner \(gdtk\)[[:space:]]*$/ {
+			in_trivy="gdtk"; in_env=0; env_indent=0; next
+		}
+		/^[[:space:]]*- name: Run Trivy Vulnerability Scanner \(gdtk-non-free\)[[:space:]]*$/ {
+			in_trivy="gdtk-non-free"; in_env=0; env_indent=0; next
+		}
+		/^[^[:space:]#]/ || /^  [a-zA-Z0-9_-]+:/ || /^[[:space:]]*- / {
+			in_trivy=""; in_env=0; env_indent=0
+		}
+		in_trivy != "" && /^[[:space:]]*env:[[:space:]]*$/ {
+			match($0, /^[[:space:]]*/)
+			env_indent=RLENGTH
+			in_env=1
+			next
+		}
+		in_trivy != "" && in_env && !/^[[:space:]]*($|#)/ {
+			match($0, /^[[:space:]]*/)
+			if (RLENGTH <= env_indent) {
+				in_env=0
+				env_indent=0
+			}
+		}
+		in_trivy != "" && in_env && /^[[:space:]]*TRIVY_PLATFORM: \$\{\{ matrix\.platform \}\}[[:space:]]*$/ {
+			if (in_trivy == "gdtk") gdtk++
+			else if (in_trivy == "gdtk-non-free") nonfree++
+		}
+		END {
+			if (gdtk != 1 || nonfree != 1) exit 1
+		}
+	' "$workflow_file" || fail "build.yml must set TRIVY_PLATFORM: \${{ matrix.platform }} inside both Trivy scanner steps' env blocks"
+}
+
 # 5. dependabot.yml LTS ignore rules, build.yml least-privilege/Trivy, Dockerfile hygiene, .gitignore
 test_repo_governance_invariants() {
 	local dep="$REPO_ROOT/.github/dependabot.yml"
@@ -382,15 +420,7 @@ test_repo_governance_invariants() {
 	# shellcheck disable=SC2016
 	assert_eq "2" "$(grep -c '\*\.platform=\${{ matrix\.platform }}' "$build")" \
 		"build.yml must pass *.platform=\${{ matrix.platform }} for both bake jobs"
-	# shellcheck disable=SC2016
-	assert_eq "2" "$(grep -cE '^[[:space:]]*TRIVY_PLATFORM: \$\{\{ matrix\.platform \}\}[[:space:]]*$' "$build")" \
-		"build.yml must set TRIVY_PLATFORM: \${{ matrix.platform }} for both Trivy scan steps"
-	awk '
-		/- name: Run Trivy Vulnerability Scanner \(gdtk(-non-free)?\)/ { in_trivy=1; next }
-		in_trivy && /^[[:space:]]*- name:/ { in_trivy=0 }
-		in_trivy && /^[[:space:]]*TRIVY_PLATFORM: \$\{\{ matrix\.platform \}\}[[:space:]]*$/ { count++ }
-		END { if (count != 2) exit 1 }
-	' "$build" || fail "build.yml must set TRIVY_PLATFORM: \${{ matrix.platform }} inside both Trivy scanner steps"
+	assert_trivy_platform_steps "$build"
 	assert_eq "2" "$(grep -c 'docker buildx imagetools create' "$build")" \
 		"build.yml must merge multi-arch manifests via imagetools create for both targets"
 	# shellcheck disable=SC2016
