@@ -411,6 +411,15 @@ test_repo_governance_invariants() {
 	# Negative / boundary: degraded Gate 2 must record pass-degraded rather than undegraded pass
 	grep -Fq '"pass-degraded"' "$ci_local" \
 		|| fail "scripts/ci-local.ps1 must record pass-degraded when Gate 2 falls back locally"
+	awk '
+		/^function Write-CiGateSummary / { in_summary=1; next }
+		in_summary && /^}/ { in_summary=0 }
+		in_summary && /\$DegradedGates -contains/ { in_degraded=1; next }
+		in_degraded && /lint:bake/ && /gdtk-non-free/ { summary_ok=1 }
+		/\$GateResults\["gate2_task_lint"\] = "pass-degraded"/ { in_gate2_deg=1; next }
+		in_gate2_deg && /Write-Pass/ && /lint:bake/ && /gdtk-non-free/ { gate2_ok=1; in_gate2_deg=0 }
+		END { if (!summary_ok || !gate2_ok) exit 1 }
+	' "$ci_local" || fail "scripts/ci-local.ps1 degraded summary and Gate 2 output must name skipped lint:bake target gdtk-non-free"
 	# Negative / boundary: -CI mode must fail closed if ignored fingerprint entries exceed MaxIgnoredFiles
 	# shellcheck disable=SC2016
 	grep -Fq 'if ($IsCI -and $skippedByCount -gt 0)' "$ci_local" \
