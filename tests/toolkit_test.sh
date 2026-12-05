@@ -252,6 +252,100 @@ test_clean_workflow_tags() {
 	done
 }
 
+assert_dockerfile_tmp_prune_counts() {
+	local dockerfile="$1"
+	local toolkit_count nonfree_count
+	read -r toolkit_count nonfree_count < <(awk '
+		/^[[:space:]]*#/ { next }
+		/^[[:space:]]*[Ff][Rr][Oo][Mm][[:space:]]/ {
+			stage = ""
+			n = split($0, fields, /[[:space:]]+/)
+			for (i = 1; i < n; i++) {
+				if (tolower(fields[i]) == "as") {
+					stage = fields[i + 1]
+				}
+			}
+			next
+		}
+		index($0, "find /tmp -mindepth 1 -maxdepth 1 ! -name runtime-root -exec rm -rf {} +") > 0 {
+			if (stage == "toolkit") toolkit_count++
+			else if (stage == "non-free") nonfree_count++
+		}
+		END { printf "%d %d\n", toolkit_count + 0, nonfree_count + 0 }
+	' "$dockerfile")
+
+	assert_eq "2" "$toolkit_count" \
+		"Dockerfile toolkit stage must prune /tmp in both cleanup steps"
+	assert_eq "2" "$nonfree_count" \
+		"Dockerfile non-free stage must prune /tmp in both cleanup steps"
+}
+
+test_dockerfile_tmp_prune_counts_boundaries() {
+	local prune_cmd='find /tmp -mindepth 1 -maxdepth 1 ! -name runtime-root -exec rm -rf {} +'
+	local rc
+
+	# Negative: per-stage imbalance (3 in toolkit, 1 in non-free) must fail closed on toolkit
+	cat > "$TEST_TMP/Dockerfile.imbalance" <<-EOF
+		FROM ubuntu:26.04 AS toolkit
+		RUN $prune_cmd
+		RUN $prune_cmd
+		RUN $prune_cmd
+		FROM toolkit AS non-free
+		RUN $prune_cmd
+	EOF
+	rc=0
+	( assert_dockerfile_tmp_prune_counts "$TEST_TMP/Dockerfile.imbalance" ) 2>"$TEST_TMP/prune_imbalance.err" || rc=$?
+	assert_eq "1" "$rc" "per-stage imbalance (3/1) must fail closed"
+	grep -Fq "Dockerfile toolkit stage must prune /tmp in both cleanup steps (expected '2', got '3')" "$TEST_TMP/prune_imbalance.err" \
+		|| fail "imbalance failure must report toolkit expected '2', got '3'"
+
+	# Negative: non-free stage shortfall (2 in toolkit, 1 in non-free) must fail closed on non-free
+	cat > "$TEST_TMP/Dockerfile.nonfree_short" <<-EOF
+		FROM ubuntu:26.04 AS toolkit
+		RUN $prune_cmd
+		RUN $prune_cmd
+		FROM toolkit AS non-free
+		RUN $prune_cmd
+	EOF
+	rc=0
+	( assert_dockerfile_tmp_prune_counts "$TEST_TMP/Dockerfile.nonfree_short" ) 2>"$TEST_TMP/prune_nonfree_short.err" || rc=$?
+	assert_eq "1" "$rc" "non-free stage shortfall (2/1) must fail closed"
+	grep -Fq "Dockerfile non-free stage must prune /tmp in both cleanup steps (expected '2', got '1')" "$TEST_TMP/prune_nonfree_short.err" \
+		|| fail "shortfall failure must report non-free expected '2', got '1'"
+
+	# Boundary: commented # find /tmp ... lines must not satisfy stage count
+	{
+		printf 'FROM ubuntu:26.04 AS toolkit\n'
+		printf 'RUN %s\n' "$prune_cmd"
+		printf '# %s\n' "$prune_cmd"
+		printf '  # RUN %s\n' "$prune_cmd"
+		printf 'FROM toolkit AS non-free\n'
+		printf 'RUN %s\n' "$prune_cmd"
+		printf 'RUN %s\n' "$prune_cmd"
+	} > "$TEST_TMP/Dockerfile.commented"
+	rc=0
+	( assert_dockerfile_tmp_prune_counts "$TEST_TMP/Dockerfile.commented" ) 2>"$TEST_TMP/prune_commented.err" || rc=$?
+	assert_eq "1" "$rc" "commented # find /tmp lines must be ignored and fail closed"
+	grep -Fq "Dockerfile toolkit stage must prune /tmp in both cleanup steps (expected '2', got '1')" "$TEST_TMP/prune_commented.err" \
+		|| fail "commented line failure must report toolkit expected '2', got '1'"
+
+	# Positive boundary: 2 active per stage with extra commented # find /tmp lines must pass
+	{
+		printf 'FROM ubuntu:26.04 AS toolkit\n'
+		printf 'RUN %s\n' "$prune_cmd"
+		printf '# %s\n' "$prune_cmd"
+		printf 'RUN %s\n' "$prune_cmd"
+		printf 'FROM toolkit AS non-free\n'
+		printf 'RUN %s\n' "$prune_cmd"
+		printf '  # RUN %s\n' "$prune_cmd"
+		printf 'RUN %s\n' "$prune_cmd"
+	} > "$TEST_TMP/Dockerfile.valid_comments"
+	rc=0
+	( assert_dockerfile_tmp_prune_counts "$TEST_TMP/Dockerfile.valid_comments" ) 2>"$TEST_TMP/prune_valid_comments.err" || rc=$?
+	assert_eq "0" "$rc" "2 active prune commands per stage with commented lines must pass"
+	[ ! -s "$TEST_TMP/prune_valid_comments.err" ] || fail "valid commented Dockerfile fixture must not write to stderr"
+}
+
 # 5. dependabot.yml LTS ignore rules, build.yml least-privilege/Trivy, Dockerfile hygiene, .gitignore
 test_repo_governance_invariants() {
 	local dep="$REPO_ROOT/.github/dependabot.yml"
@@ -387,8 +481,7 @@ test_repo_governance_invariants() {
 	if grep -q '/root/\.npm' "$REPO_ROOT/Dockerfile"; then
 		fail "Dockerfile should not contain dead rm -rf /root/.npm when HOME=/tmp"
 	fi
-	assert_eq "4" "$(grep -c 'find /tmp -mindepth 1 -maxdepth 1 ! -name runtime-root -exec rm -rf {} +' "$REPO_ROOT/Dockerfile")" \
-		"Dockerfile must prune /tmp in all 4 cleanup steps across toolkit and non-free stages"
+	assert_dockerfile_tmp_prune_counts "$REPO_ROOT/Dockerfile"
 
 	grep -qx '\.ci-local/' "$REPO_ROOT/.gitignore" \
 		|| fail ".gitignore must ignore .ci-local/"
@@ -633,6 +726,7 @@ test_tiled_wrapper
 test_taskfile_contracts
 test_clean_workflow_tags
 test_repo_governance_invariants
+test_dockerfile_tmp_prune_counts_boundaries
 test_release_bom_extraction
 test_notify_result_precedence
 
