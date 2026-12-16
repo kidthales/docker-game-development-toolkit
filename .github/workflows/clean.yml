@@ -26,14 +26,59 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Prune Untagged & Obsolete GHCR Images
+      - name: Checkout repository tags
+        uses: actions/checkout@v7
+        with:
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Resolve Protected Release & Git Tags
+        id: resolve-exclude-tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          base_pattern='^(latest|v?[0-9]+\.[0-9]+\.[0-9]+.*|v?[0-9]{4}-[0-9]{2}-[0-9]{2}.*)$'
+
+          release_tags="$(gh api --paginate "repos/${REPO}/releases" --jq '.[].tag_name // empty')"
+          git_tags="$(git tag --list)"
+
+          if [ -z "$git_tags" ]; then
+            echo "ERROR: git tag resolution returned no tags; failing closed to protect GHCR release tags." >&2
+            exit 1
+          fi
+
+          raw_tags="$(printf '%s\n%s\n' "$release_tags" "$git_tags" | awk 'NF' | sort -u)"
+          if [ -z "$raw_tags" ]; then
+            echo "ERROR: no release or git tags resolved; failing closed." >&2
+            exit 1
+          fi
+
+          if printf '%s\n' "$raw_tags" | grep -qE '[,[:space:]]'; then
+            echo "ERROR: resolved tag contains unsupported comma or whitespace character." >&2
+            exit 1
+          fi
+
+          escaped_tags="$(printf '%s\n' "$raw_tags" | sed -e 's/[].^$*+?(){}|[\]/\\&/g' -e 's/^/^/' -e 's/$/$/' | paste -sd ',' -)"
+          if [ -z "$escaped_tags" ]; then
+            echo "ERROR: failed to format dynamic exclude-tags patterns." >&2
+            exit 1
+          fi
+
+          exclude_tags="${base_pattern},${escaped_tags}"
+          printf 'exclude-tags=%s\n' "$exclude_tags" >> "$GITHUB_OUTPUT"
+
+      - name: Prune Untagged & Ephemeral GHCR Images
         uses: dataaxiom/ghcr-cleanup-action@v1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           packages: gdtk,gdtk-non-free
           delete-untagged: true
           older-than: 30 days
-          delete-tags: '.*'
+          delete-tags: '^(sha|pr)-.*$'
           use-regex: true
-          exclude-tags: '^(latest|v?[0-9]+\.[0-9]+\.[0-9]+.*)$'
+          exclude-tags: ${{ steps.resolve-exclude-tags.outputs.exclude-tags }}
+          validate: true
           dry-run: ${{ inputs.dry-run || false }}
