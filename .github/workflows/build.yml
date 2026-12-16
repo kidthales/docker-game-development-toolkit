@@ -6,11 +6,19 @@ on:
       - main
     tags:
       - 'v*.*.*'
-      - '[0-9]+.[0-9]+.[0-9]+*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+      - '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+      - 'v[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
   pull_request:
     branches:
       - main
-  workflow_dispatch: ~
+  workflow_dispatch:
+    inputs:
+      backfill-tag:
+        description: 'Historical release git tag to rebuild and republish without overwriting :latest (e.g. 2026-10-03)'
+        type: string
+        required: false
+        default: ''
   release:
     types: [published]
 
@@ -28,8 +36,17 @@ jobs:
     permissions:
       contents: read
       packages: read
+    outputs:
+      backfill_tag: ${{ steps.resolve-backfill.outputs.backfill_tag }}
+      tiled_version: ${{ steps.resolve-backfill.outputs.tiled_version }}
+      tile_extruder_version: ${{ steps.resolve-backfill.outputs.tile_extruder_version }}
+      yaml_version: ${{ steps.resolve-backfill.outputs.yaml_version }}
+      aseprite_git_ref: ${{ steps.resolve-backfill.outputs.aseprite_git_ref }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-tags: ${{ github.event_name == 'workflow_dispatch' && inputs.backfill-tag != '' }}
+          persist-credentials: false
       - uses: arduino/setup-task@v3
         with:
           version: 3.x
@@ -54,6 +71,86 @@ jobs:
           docker buildx bake -f .env -f docker-bake.hcl --call=check gdtk
       - name: Run Unit Tests
         run: task test:unit
+      - name: Resolve Backfill Tool Versions
+        id: resolve-backfill
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BACKFILL_TAG: ${{ inputs.backfill-tag }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ -z "$BACKFILL_TAG" ]; then
+            {
+              printf 'backfill_tag=\n'
+              printf 'tiled_version=\n'
+              printf 'tile_extruder_version=\n'
+              printf 'yaml_version=\n'
+              printf 'aseprite_git_ref=\n'
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          case "$BACKFILL_TAG" in
+            latest|sha-*|pr-*)
+              echo "ERROR: backfill-tag '$BACKFILL_TAG' must not target latest or ephemeral tags." >&2
+              exit 1
+              ;;
+          esac
+
+          if ! printf '%s\n' "$BACKFILL_TAG" | grep -qE '^(v?[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9._-]+)?|v?[0-9]{4}-[0-9]{2}-[0-9]{2}([._-][A-Za-z0-9._-]+)?)$'; then
+            echo "ERROR: backfill-tag '$BACKFILL_TAG' does not match a valid release tag format." >&2
+            exit 1
+          fi
+
+          if ! git show-ref --verify --quiet "refs/tags/${BACKFILL_TAG}"; then
+            echo "ERROR: git tag 'refs/tags/${BACKFILL_TAG}' does not exist." >&2
+            exit 1
+          fi
+
+          bake_hcl="$(git show "refs/tags/${BACKFILL_TAG}:docker-bake.hcl")"
+
+          extract_bake_var() {
+            local var_name="$1"
+            printf '%s\n' "$bake_hcl" | awk -v name="$var_name" '
+              $0 ~ "^[[:space:]]*variable[[:space:]]+\"" name "\"[[:space:]]*\\{" { in_block = 1 }
+              in_block && /default[[:space:]]*=[[:space:]]*"[^"]*"/ {
+                line = $0
+                sub(/^.*default[[:space:]]*=[[:space:]]*"/, "", line)
+                sub(/".*$/, "", line)
+                print line
+                found = 1
+                exit
+              }
+              in_block && /\}/ { in_block = 0 }
+              END { if (!found) exit 1 }
+            '
+          }
+
+          TILED_VERSION="$(extract_bake_var TILED_VERSION)"
+          TILE_EXTRUDER_VERSION="$(extract_bake_var TILE_EXTRUDER_VERSION)"
+          YAML_VERSION="$(extract_bake_var YAML_VERSION)"
+          ASEPRITE_GIT_REF="$(extract_bake_var ASEPRITE_GIT_REF)"
+
+          for pair in \
+            "TILED_VERSION=${TILED_VERSION}" \
+            "TILE_EXTRUDER_VERSION=${TILE_EXTRUDER_VERSION}" \
+            "YAML_VERSION=${YAML_VERSION}" \
+            "ASEPRITE_GIT_REF=${ASEPRITE_GIT_REF}"; do
+            var_key="${pair%%=*}"
+            var_val="${pair#*=}"
+            if [ -z "$var_val" ] || ! printf '%s\n' "$var_val" | grep -qE '^[A-Za-z0-9._-]+$'; then
+              echo "ERROR: invalid or empty $var_key ('$var_val') in refs/tags/${BACKFILL_TAG}:docker-bake.hcl." >&2
+              exit 1
+            fi
+          done
+
+          {
+            printf 'backfill_tag=%s\n' "$BACKFILL_TAG"
+            printf 'tiled_version=%s\n' "$TILED_VERSION"
+            printf 'tile_extruder_version=%s\n' "$TILE_EXTRUDER_VERSION"
+            printf 'yaml_version=%s\n' "$YAML_VERSION"
+            printf 'aseprite_git_ref=%s\n' "$ASEPRITE_GIT_REF"
+          } >> "$GITHUB_OUTPUT"
 
   build-gdtk:
     name: Build Free Toolkit (gdtk - ${{ matrix.arch }}) and Push to ghcr.io/${{ github.repository_owner }}
@@ -85,6 +182,21 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Export Pinned Backfill Tool Versions (gdtk)
+        if: ${{ needs.lint.outputs.backfill_tag != '' }}
+        env:
+          TILED_VERSION: ${{ needs.lint.outputs.tiled_version }}
+          TILE_EXTRUDER_VERSION: ${{ needs.lint.outputs.tile_extruder_version }}
+          YAML_VERSION: ${{ needs.lint.outputs.yaml_version }}
+          ASEPRITE_GIT_REF: ${{ needs.lint.outputs.aseprite_git_ref }}
+        run: |
+          set -euo pipefail
+          {
+            printf 'TILED_VERSION=%s\n' "$TILED_VERSION"
+            printf 'TILE_EXTRUDER_VERSION=%s\n' "$TILE_EXTRUDER_VERSION"
+            printf 'YAML_VERSION=%s\n' "$YAML_VERSION"
+            printf 'ASEPRITE_GIT_REF=%s\n' "$ASEPRITE_GIT_REF"
+          } >> "$GITHUB_ENV"
       # Ephemeral sha-*-<arch> tags are pruned after 30 days by .github/workflows/clean.yml.
       - uses: docker/bake-action@v7
         with:
@@ -96,8 +208,8 @@ jobs:
           set: |
             *.platform=${{ matrix.platform }}
             *.cache-from=type=gha,scope=gdtk-${{ matrix.arch }}
-            *.cache-to=type=gha,mode=max,scope=gdtk-${{ matrix.arch }}
-            gdtk.tags=ghcr.io/${{ github.repository_owner }}/gdtk:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.sha, matrix.arch) || format('sha-{0}-{1}', github.sha, matrix.arch) }}
+            *.cache-to=type=gha,mode=max,scope=${{ needs.lint.outputs.backfill_tag != '' && format('gdtk-backfill-{0}', matrix.arch) || format('gdtk-{0}', matrix.arch) }}
+            gdtk.tags=ghcr.io/${{ github.repository_owner }}/gdtk:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.sha, matrix.arch) || (needs.lint.outputs.backfill_tag != '' && format('sha-{0}-backfill-{1}-{2}', github.sha, needs.lint.outputs.backfill_tag, matrix.arch) || format('sha-{0}-{1}', github.sha, matrix.arch)) }}
         env:
           IMAGES_PREFIX: ghcr.io/${{ github.repository_owner }}/
 
@@ -113,7 +225,7 @@ jobs:
         env:
           TRIVY_PLATFORM: ${{ matrix.platform }}
         with:
-          image-ref: ghcr.io/${{ github.repository_owner }}/gdtk:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.sha, matrix.arch) || format('sha-{0}-{1}', github.sha, matrix.arch) }}
+          image-ref: ghcr.io/${{ github.repository_owner }}/gdtk:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.sha, matrix.arch) || (needs.lint.outputs.backfill_tag != '' && format('sha-{0}-backfill-{1}-{2}', github.sha, needs.lint.outputs.backfill_tag, matrix.arch) || format('sha-{0}-{1}', github.sha, matrix.arch)) }}
           format: 'table'
           exit-code: '1'
           ignore-unfixed: false
@@ -121,7 +233,7 @@ jobs:
 
   merge-gdtk:
     name: Merge Multi-Arch Manifest (gdtk)
-    needs: build-gdtk
+    needs: [lint, build-gdtk]
     if: github.event_name != 'pull_request'
     concurrency:
       group: ${{ github.workflow }}-merge-gdtk-${{ github.ref }}
@@ -140,12 +252,22 @@ jobs:
       - name: Create and Push Multi-Arch Manifest (gdtk)
         env:
           PREFIX: ghcr.io/${{ github.repository_owner }}/gdtk
-          SHA_TAG: sha-${{ github.sha }}
+          SHA_TAG: ${{ needs.lint.outputs.backfill_tag != '' && format('sha-{0}-backfill-{1}', github.sha, needs.lint.outputs.backfill_tag) || format('sha-{0}', github.sha) }}
           RELEASE_TAG: ${{ github.event.release.tag_name || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+          BACKFILL_TAG: ${{ needs.lint.outputs.backfill_tag }}
         run: |
-          ARGS=(-t "${PREFIX}:latest")
-          if [ -n "$RELEASE_TAG" ]; then
-            ARGS+=(-t "${PREFIX}:${RELEASE_TAG}")
+          ARGS=()
+          if [ -n "$BACKFILL_TAG" ]; then
+            if [ "$BACKFILL_TAG" = "latest" ]; then
+              echo "ERROR: backfill-tag must not overwrite :latest." >&2
+              exit 1
+            fi
+            ARGS+=(-t "${PREFIX}:${BACKFILL_TAG}")
+          else
+            ARGS+=(-t "${PREFIX}:latest")
+            if [ -n "$RELEASE_TAG" ]; then
+              ARGS+=(-t "${PREFIX}:${RELEASE_TAG}")
+            fi
           fi
           docker buildx imagetools create "${ARGS[@]}" \
             "${PREFIX}:${SHA_TAG}-amd64" \
@@ -182,6 +304,21 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Export Pinned Backfill Tool Versions (gdtk-non-free)
+        if: ${{ needs.lint.outputs.backfill_tag != '' }}
+        env:
+          TILED_VERSION: ${{ needs.lint.outputs.tiled_version }}
+          TILE_EXTRUDER_VERSION: ${{ needs.lint.outputs.tile_extruder_version }}
+          YAML_VERSION: ${{ needs.lint.outputs.yaml_version }}
+          ASEPRITE_GIT_REF: ${{ needs.lint.outputs.aseprite_git_ref }}
+        run: |
+          set -euo pipefail
+          {
+            printf 'TILED_VERSION=%s\n' "$TILED_VERSION"
+            printf 'TILE_EXTRUDER_VERSION=%s\n' "$TILE_EXTRUDER_VERSION"
+            printf 'YAML_VERSION=%s\n' "$YAML_VERSION"
+            printf 'ASEPRITE_GIT_REF=%s\n' "$ASEPRITE_GIT_REF"
+          } >> "$GITHUB_ENV"
       # Ephemeral sha-*-<arch> tags are pruned after 30 days by .github/workflows/clean.yml.
       - uses: docker/bake-action@v7
         with:
@@ -193,8 +330,8 @@ jobs:
           set: |
             *.platform=${{ matrix.platform }}
             *.cache-from=type=gha,scope=gdtk-non-free-${{ matrix.arch }}
-            *.cache-to=type=gha,mode=max,scope=gdtk-non-free-${{ matrix.arch }}
-            gdtk-non-free.tags=ghcr.io/${{ github.repository_owner }}/gdtk-non-free:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.sha, matrix.arch) || format('sha-{0}-{1}', github.sha, matrix.arch) }}
+            *.cache-to=type=gha,mode=max,scope=${{ needs.lint.outputs.backfill_tag != '' && format('gdtk-non-free-backfill-{0}', matrix.arch) || format('gdtk-non-free-{0}', matrix.arch) }}
+            gdtk-non-free.tags=ghcr.io/${{ github.repository_owner }}/gdtk-non-free:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.sha, matrix.arch) || (needs.lint.outputs.backfill_tag != '' && format('sha-{0}-backfill-{1}-{2}', github.sha, needs.lint.outputs.backfill_tag, matrix.arch) || format('sha-{0}-{1}', github.sha, matrix.arch)) }}
         env:
           IMAGES_PREFIX: ghcr.io/${{ github.repository_owner }}/
 
@@ -210,7 +347,7 @@ jobs:
         env:
           TRIVY_PLATFORM: ${{ matrix.platform }}
         with:
-          image-ref: ghcr.io/${{ github.repository_owner }}/gdtk-non-free:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.sha, matrix.arch) || format('sha-{0}-{1}', github.sha, matrix.arch) }}
+          image-ref: ghcr.io/${{ github.repository_owner }}/gdtk-non-free:${{ github.event_name == 'pull_request' && format('pr-{0}-{1}', github.sha, matrix.arch) || (needs.lint.outputs.backfill_tag != '' && format('sha-{0}-backfill-{1}-{2}', github.sha, needs.lint.outputs.backfill_tag, matrix.arch) || format('sha-{0}-{1}', github.sha, matrix.arch)) }}
           format: 'table'
           exit-code: '1'
           ignore-unfixed: false
@@ -218,7 +355,7 @@ jobs:
 
   merge-gdtk-non-free:
     name: Merge Multi-Arch Manifest (gdtk-non-free)
-    needs: build-gdtk-non-free
+    needs: [lint, build-gdtk-non-free]
     if: github.event_name != 'pull_request'
     concurrency:
       group: ${{ github.workflow }}-merge-gdtk-non-free-${{ github.ref }}
@@ -237,12 +374,22 @@ jobs:
       - name: Create and Push Multi-Arch Manifest (gdtk-non-free)
         env:
           PREFIX: ghcr.io/${{ github.repository_owner }}/gdtk-non-free
-          SHA_TAG: sha-${{ github.sha }}
+          SHA_TAG: ${{ needs.lint.outputs.backfill_tag != '' && format('sha-{0}-backfill-{1}', github.sha, needs.lint.outputs.backfill_tag) || format('sha-{0}', github.sha) }}
           RELEASE_TAG: ${{ github.event.release.tag_name || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+          BACKFILL_TAG: ${{ needs.lint.outputs.backfill_tag }}
         run: |
-          ARGS=(-t "${PREFIX}:latest")
-          if [ -n "$RELEASE_TAG" ]; then
-            ARGS+=(-t "${PREFIX}:${RELEASE_TAG}")
+          ARGS=()
+          if [ -n "$BACKFILL_TAG" ]; then
+            if [ "$BACKFILL_TAG" = "latest" ]; then
+              echo "ERROR: backfill-tag must not overwrite :latest." >&2
+              exit 1
+            fi
+            ARGS+=(-t "${PREFIX}:${BACKFILL_TAG}")
+          else
+            ARGS+=(-t "${PREFIX}:latest")
+            if [ -n "$RELEASE_TAG" ]; then
+              ARGS+=(-t "${PREFIX}:${RELEASE_TAG}")
+            fi
           fi
           docker buildx imagetools create "${ARGS[@]}" \
             "${PREFIX}:${SHA_TAG}-amd64" \
