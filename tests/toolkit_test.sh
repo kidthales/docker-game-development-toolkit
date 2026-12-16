@@ -360,7 +360,7 @@ EOF
 	local historical_tags="2025-11-11\n2026-01-03\n2026-03-07\n2026-04-23\n2026-06-18\n2026-08-09\n2026-09-04\n2026-09-17\n2026-10-03\n"
 	local out_pos="$TEST_TMP/clean_pos.out" err_pos="$TEST_TMP/clean_pos.err"
 	local rc=0
-	run_clean_resolve "$out_pos" "$err_pos" "${historical_tags}2026.11.0\nrelease-rc.1+build(2)\n" "${historical_tags}2026.11.0\n" || rc=$?
+	run_clean_resolve "$out_pos" "$err_pos" "${historical_tags}2026.11.0\nrelease-rc.1+build(2)\nv1.0[1]\nv1.0]2\n" "${historical_tags}2026.11.0\n" || rc=$?
 	assert_eq "0" "$rc" "resolve-exclude-tags should succeed when releases and git tags resolve"
 	[ ! -s "$err_pos" ] || fail "valid resolve-exclude-tags run must not write to stderr"
 
@@ -379,6 +379,10 @@ EOF
 		"resolved exclude-tags must deduplicate overlapping release and git tags"
 	grep -qxF '^release-rc\.1\+build\(2\)$' < <(printf '%s\n' "${pattern_list[@]}") \
 		|| fail "resolved exclude-tags must escape regex metacharacters and anchor tags"
+	grep -qxF '^v1\.0\[1\]$' < <(printf '%s\n' "${pattern_list[@]}") \
+		|| fail "resolved exclude-tags must escape both [ and ] brackets"
+	grep -qxF '^v1\.0\]2$' < <(printf '%s\n' "${pattern_list[@]}") \
+		|| fail "resolved exclude-tags must escape standalone ] brackets"
 
 	matches_any_exclude_pattern() {
 		local candidate="$1" pat
@@ -390,12 +394,12 @@ EOF
 		return 1
 	}
 
-	for tag in "latest" "2025-11-11" "2026-01-03" "2026-03-07" "2026-04-23" "2026-06-18" "2026-08-09" "2026-09-04" "2026-09-17" "2026-10-03" "2026.11.0" "release-rc.1+build(2)"; do
+	for tag in "latest" "2025-11-11" "2026-01-03" "2026-03-07" "2026-04-23" "2026-06-18" "2026-08-09" "2026-09-04" "2026-09-17" "2026-10-03" "2026.11.0" "release-rc.1+build(2)" "v1.0[1]" "v1.0]2"; do
 		matches_any_exclude_pattern "$tag" \
 			|| fail "resolved exclude-tags must protect '$tag'"
 	done
 
-	for tag in "sha-5a36b5d" "sha-5a36b5d-amd64" "pr-59" "dev" "release-rcx1+build(2)" "release-rc.1+build(2)-extra"; do
+	for tag in "sha-5a36b5d" "sha-5a36b5d-amd64" "pr-59" "dev" "release-rcx1+build(2)" "release-rc.1+build(2)-extra" "v1.01" "v1.0[1]-extra"; do
 		if matches_any_exclude_pattern "$tag"; then
 			fail "resolved exclude-tags must not protect '$tag'"
 		fi
@@ -1140,6 +1144,17 @@ test_build_backfill_and_tag_guards() {
 	grep -Fq "format('gdtk-non-free-backfill-{0}', matrix.arch)" "$build" \
 		|| fail "build.yml build-gdtk-non-free must isolate cache-to scope during backfill"
 
+	local export_gdtk export_nonfree
+	export_gdtk="$(extract_workflow_step_run "$build" "Export Pinned Backfill Tool Versions (gdtk)")"
+	export_nonfree="$(extract_workflow_step_run "$build" "Export Pinned Backfill Tool Versions (gdtk-non-free)")"
+	[ -n "$export_gdtk" ] || fail "missing Export Pinned Backfill Tool Versions (gdtk) step"
+	[ -n "$export_nonfree" ] || fail "missing Export Pinned Backfill Tool Versions (gdtk-non-free) step"
+	if grep -Fq 'ASEPRITE_GIT_REF' <<< "$export_gdtk"; then
+		fail "build-gdtk backfill export step must not export ASEPRITE_GIT_REF"
+	fi
+	grep -Fq 'ASEPRITE_GIT_REF' <<< "$export_nonfree" \
+		|| fail "build-gdtk-non-free backfill export step must export ASEPRITE_GIT_REF"
+
 	# C. resolve-backfill positive, negative, and boundary execution in an isolated git repo
 	local resolve_backfill="$TEST_TMP/resolve_backfill.sh"
 	extract_workflow_step_run "$build" "Resolve Backfill Tool Versions" > "$resolve_backfill"
@@ -1168,9 +1183,9 @@ variable \"TILE_EXTRUDER_VERSION\" { default = \"2.1.${idx}\" }
 variable \"YAML_VERSION\" { default = \"2.8.${idx}\" }"
 	done
 
-	# Boundary: multi-line HCL variable block formatting
+	# Boundary: multi-line HCL variable block formatting with commented # and // defaults
 	local multiline_hcl
-	multiline_hcl="$(printf 'variable "TILED_VERSION" {\n  default = "1.12.2"\n}\nvariable "TILE_EXTRUDER_VERSION" {\n  default = "2.1.1"\n}\nvariable "YAML_VERSION" {\n  default = "2.9.1"\n}\nvariable "ASEPRITE_GIT_REF" {\n  default = "v1.3.18.6"\n}')"
+	multiline_hcl="$(printf 'variable "TILED_VERSION" {\n  # default = "0.0.0"\n  // default = "0.0.1"\n  default = "1.12.2"\n}\nvariable "TILE_EXTRUDER_VERSION" {\n  default = "2.1.1"\n}\nvariable "YAML_VERSION" {\n  default = "2.9.1"\n}\nvariable "ASEPRITE_GIT_REF" {\n  default = "v1.3.18.6"\n}')"
 	commit_bake_tag "v2026.11.0" "$multiline_hcl"
 
 	# Negative bake fixtures
@@ -1236,13 +1251,22 @@ variable "ASEPRITE_GIT_REF" { default = "v1.3.18;echo" }'
 	grep -qx 'tiled_version=1.12.2' "$bf_out" || fail "multi-line TILED_VERSION extraction failed"
 	grep -qx 'aseprite_git_ref=v1.3.18.6' "$bf_out" || fail "multi-line ASEPRITE_GIT_REF extraction failed"
 
-	# Negative: reject latest, ephemeral prefixes, invalid format, and missing tag
+	# Negative: reject latest, ephemeral prefixes, invalid format, multiline injection, and missing tag
 	for tag in "latest" "sha-5a36b5d" "pr-59" "feature-branch" "../main" "2026-10" "2026-12-31"; do
 		rc=0
 		run_resolve_backfill "workflow_dispatch" "$tag" "$bf_out" "$bf_err" || rc=$?
 		assert_eq "1" "$rc" "resolve-backfill must reject invalid/missing backfill-tag '$tag'"
 		[ ! -s "$bf_out" ] || fail "rejected backfill-tag '$tag' must not write GITHUB_OUTPUT"
 	done
+
+	local multiline_tag
+	multiline_tag=$'2026-10-03\ninjected=1'
+	rc=0
+	run_resolve_backfill "workflow_dispatch" "$multiline_tag" "$bf_out" "$bf_err" || rc=$?
+	assert_eq "1" "$rc" "resolve-backfill must reject multiline backfill-tag at format check"
+	[ ! -s "$bf_out" ] || fail "multiline backfill-tag must not write GITHUB_OUTPUT"
+	grep -Fq 'does not match a valid release tag format' "$bf_err" \
+		|| fail "multiline backfill-tag must fail with release tag format error"
 
 	# Negative: fail closed on empty, missing, or unsafe docker-bake.hcl variables
 	for tag in "2026.11.1-empty" "2026.11.2-missing" "2026.11.3-inject"; do

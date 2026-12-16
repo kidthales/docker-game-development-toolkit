@@ -210,6 +210,9 @@ If a historical release tag (such as `2026-10-03`) is missing from GHCR, republi
 gh workflow run build.yml -f backfill-tag=2026-10-03
 ```
 
+> [!NOTE]
+> `backfill-tag` builds with the current `HEAD` `Dockerfile` and `docker-bake.hcl` while injecting the pinned tool versions from the target tag. It is compatible with tags from `2026-06-18` onward that use Tiled `1.12+` AppImage asset names (`Tiled-${tiled_version}_Linux_x86_64.AppImage`; earlier `2025-11-11`–`2026-04-23` tags pinned `TILED_VERSION=1.11.2`, whose upstream releases used `Qt-5`/`Qt-6` AppImage filenames), and `gdtk-non-free` backfills require a matching `ghcr.io/kidthales/aseprite:<ASEPRITE_GIT_REF>-headless` image.
+
 1. **Pinned tool resolution (`resolve-backfill`)**: The `lint` job fetches repository tags (`fetch-tags: true`), validates that `backfill-tag` is a valid release tag (rejecting `latest`, `sha-*`, and `pr-*` fail-closed), verifies `refs/tags/<tag>`, and extracts `TILED_VERSION`, `TILE_EXTRUDER_VERSION`, `YAML_VERSION`, and `ASEPRITE_GIT_REF` directly from `refs/tags/<tag>:docker-bake.hcl`.
 2. **Isolated build & cache scope**: `build-gdtk` and `build-gdtk-non-free` inject those pinned tool versions, push per-arch candidates under `sha-<sha>-backfill-<tag>-<arch>`, and isolate `cache-to` under `gdtk-backfill-<arch>` / `gdtk-non-free-backfill-<arch>`.
 3. **Non-clobbering `:latest` guard**: `merge-gdtk` and `merge-gdtk-non-free` publish only `:<backfill-tag>` (omitting `:latest` and failing closed if `BACKFILL_TAG=latest`).

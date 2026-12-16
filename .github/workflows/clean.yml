@@ -61,7 +61,7 @@ jobs:
             exit 1
           fi
 
-          escaped_tags="$(printf '%s\n' "$raw_tags" | sed -e 's/[.^$*+?(){}|[\\]/\\&/g' -e 's/^/^/' -e 's/$/$/' | paste -sd ',' -)"
+          escaped_tags="$(printf '%s\n' "$raw_tags" | sed -e 's/[].^$*+?(){}|[\]/\\&/g' -e 's/^/^/' -e 's/$/$/' | paste -sd ',' -)"
           if [ -z "$escaped_tags" ]; then
             echo "ERROR: failed to format dynamic exclude-tags patterns." >&2
             exit 1

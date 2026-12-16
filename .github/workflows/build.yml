@@ -97,7 +97,8 @@ jobs:
               ;;
           esac
 
-          if ! printf '%s\n' "$BACKFILL_TAG" | grep -qE '^(v?[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9._-]+)?|v?[0-9]{4}-[0-9]{2}-[0-9]{2}([._-][A-Za-z0-9._-]+)?)$'; then
+          backfill_tag_re='^(v?[0-9]+\.[0-9]+\.[0-9]+([._-][A-Za-z0-9._-]+)?|v?[0-9]{4}-[0-9]{2}-[0-9]{2}([._-][A-Za-z0-9._-]+)?)$'
+          if [[ ! "$BACKFILL_TAG" =~ $backfill_tag_re ]]; then
             echo "ERROR: backfill-tag '$BACKFILL_TAG' does not match a valid release tag format." >&2
             exit 1
           fi
@@ -113,6 +114,7 @@ jobs:
             local var_name="$1"
             printf '%s\n' "$bake_hcl" | awk -v name="$var_name" '
               $0 ~ "^[[:space:]]*variable[[:space:]]+\"" name "\"[[:space:]]*\\{" { in_block = 1 }
+              in_block && /^[[:space:]]*(#|\/\/)/ { next }
               in_block && /default[[:space:]]*=[[:space:]]*"[^"]*"/ {
                 line = $0
                 sub(/^.*default[[:space:]]*=[[:space:]]*"/, "", line)
@@ -188,14 +190,12 @@ jobs:
           TILED_VERSION: ${{ needs.lint.outputs.tiled_version }}
           TILE_EXTRUDER_VERSION: ${{ needs.lint.outputs.tile_extruder_version }}
           YAML_VERSION: ${{ needs.lint.outputs.yaml_version }}
-          ASEPRITE_GIT_REF: ${{ needs.lint.outputs.aseprite_git_ref }}
         run: |
           set -euo pipefail
           {
             printf 'TILED_VERSION=%s\n' "$TILED_VERSION"
             printf 'TILE_EXTRUDER_VERSION=%s\n' "$TILE_EXTRUDER_VERSION"
             printf 'YAML_VERSION=%s\n' "$YAML_VERSION"
-            printf 'ASEPRITE_GIT_REF=%s\n' "$ASEPRITE_GIT_REF"
           } >> "$GITHUB_ENV"
       # Ephemeral sha-*-<arch> tags are pruned after 30 days by .github/workflows/clean.yml.
       - uses: docker/bake-action@v7
