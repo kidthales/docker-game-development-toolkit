@@ -197,3 +197,31 @@ To build the non-free image locally without downloading private images from GHCR
    cd ../docker-game-development-toolkit
    task build -- gdtk-non-free
    ```
+
+---
+
+## GHCR Tag Retention & Historical Release Backfill
+
+### Historical Release Tag Backfill (`build.yml`)
+
+If a historical release tag (such as `2026-10-03`) is missing from GHCR, republish its multi-arch manifest for `gdtk` and `gdtk-non-free` via the `Build` workflow's `workflow_dispatch` input `backfill-tag` without overwriting `:latest`:
+
+```shell
+gh workflow run build.yml -f backfill-tag=2026-10-03
+```
+
+1. **Pinned tool resolution (`resolve-backfill`)**: The `lint` job fetches repository tags (`fetch-tags: true`), validates that `backfill-tag` is a valid release tag (rejecting `latest`, `sha-*`, and `pr-*` fail-closed), verifies `refs/tags/<tag>`, and extracts `TILED_VERSION`, `TILE_EXTRUDER_VERSION`, `YAML_VERSION`, and `ASEPRITE_GIT_REF` directly from `refs/tags/<tag>:docker-bake.hcl`.
+2. **Isolated build & cache scope**: `build-gdtk` and `build-gdtk-non-free` inject those pinned tool versions, push per-arch candidates under `sha-<sha>-backfill-<tag>-<arch>`, and isolate `cache-to` under `gdtk-backfill-<arch>` / `gdtk-non-free-backfill-<arch>`.
+3. **Non-clobbering `:latest` guard**: `merge-gdtk` and `merge-gdtk-non-free` publish only `:<backfill-tag>` (omitting `:latest` and failing closed if `BACKFILL_TAG=latest`).
+
+### Dry-Run GHCR Cleanup Verification (`clean.yml`)
+
+The `Clean` workflow (`.github/workflows/clean.yml`, scheduled daily at `04:20 UTC`) prunes only untagged manifests and ephemeral `sha-*` / `pr-*` tags (`delete-tags: '^(sha|pr)-.*$'`) older than `30 days` across `gdtk,gdtk-non-free`. Its `resolve-exclude-tags` step resolves all GitHub Release tags and Git tags (`fetch-tags: true`, `persist-credentials: false`), fails closed if tag resolution is empty, and passes `exclude-tags` with `validate: true`.
+
+Verify cleanup behavior safely before any destructive run using `dry-run: true` (the `workflow_dispatch` default):
+
+```shell
+gh workflow run clean.yml -f dry-run=true
+```
+
+Inspect the **Prune Untagged & Ephemeral GHCR Images** step logs in the triggered run to confirm `exclude-tags` includes all protected release tags (`latest`, `YYYY.MM.PATCH`, and `YYYY-MM-DD`) and that only expected ephemeral `sha-*` / `pr-*` tags or untagged digests are listed for pruning.
