@@ -232,24 +232,209 @@ EOF
 		"Taskfile.yml test/test:gdtk/test:non-free must parameterize image tags via \${IMAGES_TAG:-latest}"
 }
 
-# 4. clean.yml exclude-tags matching and rejection
+extract_workflow_step_run() {
+	local workflow_file="$1"
+	local step_name="$2"
+	awk -v target="$step_name" '
+		{
+			line = $0
+			sub(/^[[:space:]]*/, "", line)
+			sub(/[[:space:]]*$/, "", line)
+		}
+		line == "- name: " target { in_step = 1; next }
+		in_step && !in_run && line ~ /^- name:/ { exit 1 }
+		in_step && !in_run && line == "run: |" {
+			match($0, /^[[:space:]]*/)
+			run_indent = RLENGTH
+			in_run = 1
+			next
+		}
+		in_run && /^[[:space:]]*$/ {
+			if (script_indent > 0) print ""
+			next
+		}
+		in_run {
+			match($0, /^[[:space:]]*/)
+			if (RLENGTH <= run_indent) exit
+			if (script_indent == 0) script_indent = RLENGTH
+			print substr($0, script_indent + 1)
+		}
+	' "$workflow_file"
+}
+
+# 4. clean.yml ephemeral delete-tags and fail-closed dynamic release/tag exclude-tags
 test_clean_workflow_tags() {
-	local pattern
-	pattern="$(sed -n "s/.*exclude-tags:[[:space:]]*'\(.*\)'/\1/p" "$REPO_ROOT/.github/workflows/clean.yml")"
-	[ -n "$pattern" ] || fail "clean.yml missing exclude-tags regex"
+	local clean="$REPO_ROOT/.github/workflows/clean.yml"
+
+	grep -Fq 'uses: actions/checkout@v7' "$clean" \
+		|| fail "clean.yml must check out tags with actions/checkout@v7"
+	grep -Eq '^[[:space:]]*fetch-tags:[[:space:]]*true[[:space:]]*$' "$clean" \
+		|| fail "clean.yml checkout must set fetch-tags: true"
+	grep -Eq '^[[:space:]]*persist-credentials:[[:space:]]*false[[:space:]]*$' "$clean" \
+		|| fail "clean.yml checkout must set persist-credentials: false"
+	grep -Eq '^[[:space:]]*validate:[[:space:]]*true[[:space:]]*$' "$clean" \
+		|| fail "clean.yml ghcr-cleanup-action must enable validate: true"
+	grep -Eq '^[[:space:]]*use-regex:[[:space:]]*true[[:space:]]*$' "$clean" \
+		|| fail "clean.yml ghcr-cleanup-action must enable use-regex: true"
+	# shellcheck disable=SC2016
+	grep -Fq 'exclude-tags: ${{ steps.resolve-exclude-tags.outputs.exclude-tags }}' "$clean" \
+		|| fail "clean.yml must wire dynamic exclude-tags output from resolve-exclude-tags"
+	if grep -Eq "^[[:space:]]*delete-tags:[[:space:]]*'\.\*'[[:space:]]*$" "$clean"; then
+		fail "clean.yml must not use opt-out delete-tags: '.*'"
+	fi
+
+	local delete_pattern
+	delete_pattern="$(sed -n "s/.*delete-tags:[[:space:]]*'\(.*\)'/\1/p" "$clean")"
+	assert_eq '^(sha|pr)-.*$' "$delete_pattern" \
+		"clean.yml delete-tags must explicitly target only ephemeral sha-* and pr-* tags"
 
 	local tag
-	for tag in "latest" "1.0.0" "v1.2.3" "2026.11.0" "v2026.11.0-rc1"; do
-		if ! grep -Eq "$pattern" <<< "$tag"; then
-			fail "clean.yml exclude-tags should retain release/latest tag '$tag'"
+	for tag in "sha-5a36b5d" "sha-5a36b5d-amd64" "sha-5a36b5d-backfill-2026-10-03-arm64" "pr-59" "pr-5a36b5d-amd64"; do
+		if ! grep -Eq "$delete_pattern" <<< "$tag"; then
+			fail "clean.yml delete-tags should target ephemeral tag '$tag'"
 		fi
 	done
 
-	for tag in "sha-5a36b5d" "sha-5a36b5d-amd64" "sha-5a36b5d-arm64" "pr-59" "dev" "latest-dev" "v1.2" "1.2" ""; do
-		if grep -Eq "$pattern" <<< "$tag"; then
-			fail "clean.yml exclude-tags must not protect ephemeral tag '$tag'"
+	for tag in "latest" "2025-11-11" "2026-01-03" "2026-03-07" "2026-04-23" "2026-06-18" "2026-08-09" "2026-09-04" "2026-09-17" "2026-10-03" "v1.2.3" "1.0.0" "2026.11.0" "dev" "latest-dev" "sha256" "pr" ""; do
+		if grep -Eq "$delete_pattern" <<< "$tag"; then
+			fail "clean.yml delete-tags must never target non-ephemeral tag '$tag'"
 		fi
 	done
+
+	local base_pattern
+	base_pattern="$(sed -n "s/^[[:space:]]*base_pattern='\(.*\)'/\1/p" "$clean")"
+	[ -n "$base_pattern" ] || fail "clean.yml missing base_pattern regex"
+
+	for tag in "latest" "1.0.0" "v1.2.3" "2026.11.0" "v2026.11.0-rc1" "2025-11-11" "2026-01-03" "2026-03-07" "2026-04-23" "2026-06-18" "2026-08-09" "2026-09-04" "2026-09-17" "2026-10-03" "v2026-10-03" "2026-10-03-hotfix"; do
+		if ! grep -Eq "$base_pattern" <<< "$tag"; then
+			fail "clean.yml base_pattern should retain release/latest tag '$tag'"
+		fi
+	done
+
+	for tag in "sha-5a36b5d" "sha-5a36b5d-amd64" "sha-5a36b5d-arm64" "pr-59" "dev" "latest-dev" "v1.2" "1.2" "2026-10" ""; do
+		if grep -Eq "$base_pattern" <<< "$tag"; then
+			fail "clean.yml base_pattern must not protect ephemeral/unmatched tag '$tag'"
+		fi
+	done
+
+	local resolve_script="$TEST_TMP/clean_resolve.sh"
+	extract_workflow_step_run "$clean" "Resolve Protected Release & Git Tags" > "$resolve_script"
+	[ -s "$resolve_script" ] || fail "failed to extract resolve-exclude-tags script from clean.yml"
+
+	local mock_bin="$TEST_TMP/clean-bin"
+	mkdir -p "$mock_bin"
+	cat <<'EOF' > "$mock_bin/gh"
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${MOCK_GH_EXIT:-0}" -ne 0 ]; then
+	exit "${MOCK_GH_EXIT}"
+fi
+printf '%b' "${MOCK_GH_OUTPUT:-}"
+EOF
+	cat <<'EOF' > "$mock_bin/git"
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${MOCK_GIT_EXIT:-0}" -ne 0 ]; then
+	exit "${MOCK_GIT_EXIT}"
+fi
+printf '%b' "${MOCK_GIT_OUTPUT:-}"
+EOF
+	chmod +x "$mock_bin/gh" "$mock_bin/git"
+
+	run_clean_resolve() {
+		local out_file="$1" err_file="$2" gh_out="$3" git_out="$4" gh_exit="${5:-0}" git_exit="${6:-0}"
+		: > "$out_file"
+		local rc=0
+		PATH="$mock_bin:$PATH" \
+			REPO="kidthales/docker-game-development-toolkit" \
+			GITHUB_OUTPUT="$out_file" \
+			MOCK_GH_OUTPUT="$gh_out" \
+			MOCK_GIT_OUTPUT="$git_out" \
+			MOCK_GH_EXIT="$gh_exit" \
+			MOCK_GIT_EXIT="$git_exit" \
+			bash "$resolve_script" 2>"$err_file" || rc=$?
+		return "$rc"
+	}
+
+	# Positive: dynamic resolution combines GH releases + git tags, deduplicates, and escapes metacharacters
+	local historical_tags="2025-11-11\n2026-01-03\n2026-03-07\n2026-04-23\n2026-06-18\n2026-08-09\n2026-09-04\n2026-09-17\n2026-10-03\n"
+	local out_pos="$TEST_TMP/clean_pos.out" err_pos="$TEST_TMP/clean_pos.err"
+	local rc=0
+	run_clean_resolve "$out_pos" "$err_pos" "${historical_tags}2026.11.0\nrelease-rc.1+build(2)\n" "${historical_tags}2026.11.0\n" || rc=$?
+	assert_eq "0" "$rc" "resolve-exclude-tags should succeed when releases and git tags resolve"
+	[ ! -s "$err_pos" ] || fail "valid resolve-exclude-tags run must not write to stderr"
+
+	local resolved_line resolved_patterns
+	resolved_line="$(cat "$out_pos")"
+	case "$resolved_line" in
+		exclude-tags=*) resolved_patterns="${resolved_line#exclude-tags=}" ;;
+		*) fail "resolve-exclude-tags must emit exclude-tags=<patterns> to GITHUB_OUTPUT" ;;
+	esac
+
+	local -a pattern_list=()
+	IFS=',' read -r -a pattern_list <<< "$resolved_patterns"
+	assert_eq "$base_pattern" "${pattern_list[0]}" \
+		"resolved exclude-tags must begin with base_pattern"
+	assert_eq "1" "$(printf '%s\n' "${pattern_list[@]}" | grep -cxF '^2026-10-03$')" \
+		"resolved exclude-tags must deduplicate overlapping release and git tags"
+	grep -qxF '^release-rc\.1\+build\(2\)$' < <(printf '%s\n' "${pattern_list[@]}") \
+		|| fail "resolved exclude-tags must escape regex metacharacters and anchor tags"
+
+	matches_any_exclude_pattern() {
+		local candidate="$1" pat
+		for pat in "${pattern_list[@]}"; do
+			if grep -Eq "$pat" <<< "$candidate"; then
+				return 0
+			fi
+		done
+		return 1
+	}
+
+	for tag in "latest" "2025-11-11" "2026-01-03" "2026-03-07" "2026-04-23" "2026-06-18" "2026-08-09" "2026-09-04" "2026-09-17" "2026-10-03" "2026.11.0" "release-rc.1+build(2)"; do
+		matches_any_exclude_pattern "$tag" \
+			|| fail "resolved exclude-tags must protect '$tag'"
+	done
+
+	for tag in "sha-5a36b5d" "sha-5a36b5d-amd64" "pr-59" "dev" "release-rcx1+build(2)" "release-rc.1+build(2)-extra"; do
+		if matches_any_exclude_pattern "$tag"; then
+			fail "resolved exclude-tags must not protect '$tag'"
+		fi
+	done
+
+	# Boundary: git tags present with zero GitHub releases still succeeds and protects git tags
+	local out_norel="$TEST_TMP/clean_norel.out" err_norel="$TEST_TMP/clean_norel.err"
+	rc=0
+	run_clean_resolve "$out_norel" "$err_norel" "" "$historical_tags" || rc=$?
+	assert_eq "0" "$rc" "resolve-exclude-tags should succeed when git tags exist and no releases are published"
+	grep -Fq '^2025-11-11$' "$out_norel" || fail "git tags must still be protected when release list is empty"
+
+	# Negative: fail closed when git tag --list returns empty (even if gh releases returns tags)
+	local out_nogit="$TEST_TMP/clean_nogit.out" err_nogit="$TEST_TMP/clean_nogit.err"
+	rc=0
+	run_clean_resolve "$out_nogit" "$err_nogit" "2026-10-03\n" "" || rc=$?
+	assert_eq "1" "$rc" "resolve-exclude-tags must fail closed when git tag resolution returns empty"
+	[ ! -s "$out_nogit" ] || fail "failed resolve-exclude-tags must not write GITHUB_OUTPUT"
+	grep -Fq 'failing closed' "$err_nogit" || fail "empty git tag error must explain fail-closed abort"
+
+	# Negative: fail closed when gh api fails
+	local out_ghfail="$TEST_TMP/clean_ghfail.out" err_ghfail="$TEST_TMP/clean_ghfail.err"
+	rc=0
+	run_clean_resolve "$out_ghfail" "$err_ghfail" "" "$historical_tags" 1 0 || rc=$?
+	[ "$rc" -ne 0 ] || fail "resolve-exclude-tags must fail closed when gh api exits non-zero"
+	[ ! -s "$out_ghfail" ] || fail "gh api failure must not write GITHUB_OUTPUT"
+
+	# Negative: fail closed on comma or whitespace in resolved tag names
+	local out_comma="$TEST_TMP/clean_comma.out" err_comma="$TEST_TMP/clean_comma.err"
+	rc=0
+	run_clean_resolve "$out_comma" "$err_comma" "" "2026-10-03\nbad,tag\n" || rc=$?
+	assert_eq "1" "$rc" "resolve-exclude-tags must fail closed on comma in tag name"
+	[ ! -s "$out_comma" ] || fail "comma-containing tag must not write GITHUB_OUTPUT"
+
+	local out_space="$TEST_TMP/clean_space.out" err_space="$TEST_TMP/clean_space.err"
+	rc=0
+	run_clean_resolve "$out_space" "$err_space" "" "2026-10-03\nbad tag\n" || rc=$?
+	assert_eq "1" "$rc" "resolve-exclude-tags must fail closed on whitespace in tag name"
+	[ ! -s "$out_space" ] || fail "whitespace-containing tag must not write GITHUB_OUTPUT"
 }
 
 assert_dockerfile_tmp_prune_counts() {
@@ -886,6 +1071,270 @@ test_notify_result_precedence() {
 		"notify must prioritize failure over cancelled regardless of job order"
 }
 
+# 8. build.yml on.push.tags globs, backfill-tag version resolution, and non-clobbering :latest guards
+test_build_backfill_and_tag_guards() {
+	local build="$REPO_ROOT/.github/workflows/build.yml"
+
+	# A. on.push.tags fnmatch globs (no regex + quantifiers or bare *)
+	local -a push_globs=()
+	local glob
+	while IFS= read -r glob; do
+		push_globs+=("$glob")
+	done < <(awk '
+		/^  push:/ { in_push = 1; next }
+		in_push && /^  [A-Za-z0-9_-]+:/ { in_push = 0; in_tags = 0 }
+		in_push && /^    tags:/ { in_tags = 1; next }
+		in_tags && /^    [A-Za-z0-9_-]+:/ { in_tags = 0 }
+		in_tags && /^[[:space:]]*-[[:space:]]+/ {
+			val = $0
+			sub(/^[[:space:]]*-[[:space:]]+/, "", val)
+			gsub(/^'\''|'\''$/, "", val)
+			gsub(/^"|"$/, "", val)
+			print val
+		}
+	' "$build")
+	assert_eq "4" "${#push_globs[@]}" "build.yml on.push.tags must define 4 fnmatch release tag globs"
+
+	for glob in "${push_globs[@]}"; do
+		if grep -qE '[+{}]' <<< "$glob" || [ "$glob" = "*" ]; then
+			fail "build.yml on.push.tags pattern '$glob' must use fnmatch globs, not regex quantifiers or bare '*'"
+		fi
+	done
+
+	matches_push_glob() {
+		local candidate="$1" pat
+		for pat in "${push_globs[@]}"; do
+			# shellcheck disable=SC2053
+			if [[ "$candidate" == $pat ]]; then
+				return 0
+			fi
+		done
+		return 1
+	}
+
+	local tag
+	for tag in "v1.2.3" "1.2.3" "2026.11.0" "v2026.11.0-rc1" "2025-11-11" "2026-01-03" "2026-03-07" "2026-04-23" "2026-06-18" "2026-08-09" "2026-09-04" "2026-09-17" "2026-10-03" "v2026-10-03"; do
+		matches_push_glob "$tag" \
+			|| fail "build.yml on.push.tags globs must match release tag '$tag'"
+	done
+
+	for tag in "latest" "sha-5a36b5d" "pr-59" "v1.2" "1.2" "2026-10" "feature-2026-10-03" "dev" ""; do
+		if matches_push_glob "$tag"; then
+			fail "build.yml on.push.tags globs must not match non-release tag '$tag'"
+		fi
+	done
+
+	# B. Workflow backfill-tag wiring & isolated cache/tag guards
+	grep -Eq '^[[:space:]]*backfill-tag:[[:space:]]*$' "$build" \
+		|| fail "build.yml must declare workflow_dispatch.inputs.backfill-tag"
+	# shellcheck disable=SC2016
+	grep -Fq "fetch-tags: \${{ github.event_name == 'workflow_dispatch' && inputs.backfill-tag != '' }}" "$build" \
+		|| fail "build.yml lint checkout must fetch git tags only during backfill dispatch"
+	# shellcheck disable=SC2016
+	assert_eq "4" "$(grep -c "format('sha-{0}-backfill-{1}-{2}', github.sha, needs.lint.outputs.backfill_tag, matrix.arch)" "$build")" \
+		"build.yml must isolate backfill candidate tags in both bake and Trivy steps for gdtk and gdtk-non-free"
+	# shellcheck disable=SC2016
+	grep -Fq "format('gdtk-backfill-{0}', matrix.arch)" "$build" \
+		|| fail "build.yml build-gdtk must isolate cache-to scope during backfill"
+	# shellcheck disable=SC2016
+	grep -Fq "format('gdtk-non-free-backfill-{0}', matrix.arch)" "$build" \
+		|| fail "build.yml build-gdtk-non-free must isolate cache-to scope during backfill"
+
+	# C. resolve-backfill positive, negative, and boundary execution in an isolated git repo
+	local resolve_backfill="$TEST_TMP/resolve_backfill.sh"
+	extract_workflow_step_run "$build" "Resolve Backfill Tool Versions" > "$resolve_backfill"
+	[ -s "$resolve_backfill" ] || fail "failed to extract resolve-backfill script from build.yml"
+
+	local backfill_repo="$TEST_TMP/backfill-repo"
+	mkdir -p "$backfill_repo"
+	git -C "$backfill_repo" init -q
+	git -C "$backfill_repo" config user.name "Toolkit Test"
+	git -C "$backfill_repo" config user.email "toolkit-test@example.com"
+
+	commit_bake_tag() {
+		local tag_name="$1" hcl_body="$2"
+		printf '%s\n' "$hcl_body" > "$backfill_repo/docker-bake.hcl"
+		git -C "$backfill_repo" add docker-bake.hcl
+		git -C "$backfill_repo" commit -q -m "fixture $tag_name"
+		git -C "$backfill_repo" tag "$tag_name"
+	}
+
+	local idx=0
+	for tag in "2025-11-11" "2026-01-03" "2026-03-07" "2026-04-23" "2026-06-18" "2026-08-09" "2026-09-04" "2026-09-17" "2026-10-03"; do
+		idx=$((idx + 1))
+		commit_bake_tag "$tag" "variable \"ASEPRITE_GIT_REF\" { default = \"v1.3.1${idx}\" }
+variable \"TILED_VERSION\" { default = \"1.11.${idx}\" }
+variable \"TILE_EXTRUDER_VERSION\" { default = \"2.1.${idx}\" }
+variable \"YAML_VERSION\" { default = \"2.8.${idx}\" }"
+	done
+
+	# Boundary: multi-line HCL variable block formatting
+	local multiline_hcl
+	multiline_hcl="$(printf 'variable "TILED_VERSION" {\n  default = "1.12.2"\n}\nvariable "TILE_EXTRUDER_VERSION" {\n  default = "2.1.1"\n}\nvariable "YAML_VERSION" {\n  default = "2.9.1"\n}\nvariable "ASEPRITE_GIT_REF" {\n  default = "v1.3.18.6"\n}')"
+	commit_bake_tag "v2026.11.0" "$multiline_hcl"
+
+	# Negative bake fixtures
+	commit_bake_tag "2026.11.1-empty" 'variable "TILED_VERSION" { default = "" }
+variable "TILE_EXTRUDER_VERSION" { default = "2.1.1" }
+variable "YAML_VERSION" { default = "2.9.1" }
+variable "ASEPRITE_GIT_REF" { default = "v1.3.18.6" }'
+
+	commit_bake_tag "2026.11.2-missing" 'variable "TILED_VERSION" { default = "1.12.2" }
+variable "TILE_EXTRUDER_VERSION" { default = "2.1.1" }
+variable "ASEPRITE_GIT_REF" { default = "v1.3.18.6" }'
+
+	commit_bake_tag "2026.11.3-inject" 'variable "TILED_VERSION" { default = "1.12.2" }
+variable "TILE_EXTRUDER_VERSION" { default = "2.1.1" }
+variable "YAML_VERSION" { default = "2.9.1" }
+variable "ASEPRITE_GIT_REF" { default = "v1.3.18;echo" }'
+
+	run_resolve_backfill() {
+		local event_name="$1" backfill_tag="$2" out_file="$3" err_file="$4"
+		: > "$out_file"
+		local rc=0
+		(
+			cd "$backfill_repo"
+			EVENT_NAME="$event_name" \
+			BACKFILL_TAG="$backfill_tag" \
+			GITHUB_OUTPUT="$out_file" \
+			bash "$resolve_backfill"
+		) 2>"$err_file" || rc=$?
+		return "$rc"
+	}
+
+	# Boundary: non-dispatch or empty backfill-tag clears outputs cleanly
+	local bf_out="$TEST_TMP/bf.out" bf_err="$TEST_TMP/bf.err"
+	local rc=0
+	run_resolve_backfill "push" "2026-10-03" "$bf_out" "$bf_err" || rc=$?
+	assert_eq "0" "$rc" "push event must bypass backfill resolution cleanly"
+	grep -qx 'backfill_tag=' "$bf_out" || fail "push event must emit empty backfill_tag output"
+
+	rc=0
+	run_resolve_backfill "workflow_dispatch" "" "$bf_out" "$bf_err" || rc=$?
+	assert_eq "0" "$rc" "empty workflow_dispatch backfill-tag must bypass cleanly"
+	grep -qx 'tiled_version=' "$bf_out" || fail "empty backfill-tag must emit empty tiled_version output"
+
+	# Positive: resolve every historical 2025-11-11..2026-10-03 tag
+	idx=0
+	for tag in "2025-11-11" "2026-01-03" "2026-03-07" "2026-04-23" "2026-06-18" "2026-08-09" "2026-09-04" "2026-09-17" "2026-10-03"; do
+		idx=$((idx + 1))
+		rc=0
+		run_resolve_backfill "workflow_dispatch" "$tag" "$bf_out" "$bf_err" || rc=$?
+		assert_eq "0" "$rc" "resolve-backfill should succeed for historical tag '$tag'"
+		[ ! -s "$bf_err" ] || fail "valid backfill '$tag' must not write to stderr"
+		grep -qx "backfill_tag=$tag" "$bf_out" || fail "backfill_tag output mismatch for '$tag'"
+		grep -qx "tiled_version=1.11.$idx" "$bf_out" || fail "tiled_version output mismatch for '$tag'"
+		grep -qx "tile_extruder_version=2.1.$idx" "$bf_out" || fail "tile_extruder_version output mismatch for '$tag'"
+		grep -qx "yaml_version=2.8.$idx" "$bf_out" || fail "yaml_version output mismatch for '$tag'"
+		grep -qx "aseprite_git_ref=v1.3.1$idx" "$bf_out" || fail "aseprite_git_ref output mismatch for '$tag'"
+	done
+
+	# Boundary: multi-line variable block extraction on v2026.11.0
+	rc=0
+	run_resolve_backfill "workflow_dispatch" "v2026.11.0" "$bf_out" "$bf_err" || rc=$?
+	assert_eq "0" "$rc" "resolve-backfill should parse multi-line HCL variable blocks"
+	grep -qx 'tiled_version=1.12.2' "$bf_out" || fail "multi-line TILED_VERSION extraction failed"
+	grep -qx 'aseprite_git_ref=v1.3.18.6' "$bf_out" || fail "multi-line ASEPRITE_GIT_REF extraction failed"
+
+	# Negative: reject latest, ephemeral prefixes, invalid format, and missing tag
+	for tag in "latest" "sha-5a36b5d" "pr-59" "feature-branch" "../main" "2026-10" "2026-12-31"; do
+		rc=0
+		run_resolve_backfill "workflow_dispatch" "$tag" "$bf_out" "$bf_err" || rc=$?
+		assert_eq "1" "$rc" "resolve-backfill must reject invalid/missing backfill-tag '$tag'"
+		[ ! -s "$bf_out" ] || fail "rejected backfill-tag '$tag' must not write GITHUB_OUTPUT"
+	done
+
+	# Negative: fail closed on empty, missing, or unsafe docker-bake.hcl variables
+	for tag in "2026.11.1-empty" "2026.11.2-missing" "2026.11.3-inject"; do
+		rc=0
+		run_resolve_backfill "workflow_dispatch" "$tag" "$bf_out" "$bf_err" || rc=$?
+		[ "$rc" -ne 0 ] || fail "resolve-backfill must fail closed for malformed bake tag '$tag'"
+		[ ! -s "$bf_out" ] || fail "malformed bake tag '$tag' must not write GITHUB_OUTPUT"
+	done
+
+	# D. merge-gdtk & merge-gdtk-non-free non-clobbering :latest manifest assertions
+	local merge_bin="$TEST_TMP/merge-bin"
+	mkdir -p "$merge_bin"
+	cat <<'EOF' > "$merge_bin/docker"
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${MOCK_DOCKER_LOG}"
+EOF
+	chmod +x "$merge_bin/docker"
+
+	local target step_name prefix merge_script docker_log
+	for target in "gdtk" "gdtk-non-free"; do
+		step_name="Create and Push Multi-Arch Manifest (${target})"
+		prefix="ghcr.io/kidthales/${target}"
+		merge_script="$TEST_TMP/merge_${target}.sh"
+		docker_log="$TEST_TMP/merge_${target}.log"
+		extract_workflow_step_run "$build" "$step_name" > "$merge_script"
+		[ -s "$merge_script" ] || fail "failed to extract $step_name script from build.yml"
+
+		# Positive: backfill mode publishes :<backfill-tag> only and omits :latest
+		: > "$docker_log"
+		rc=0
+		PATH="$merge_bin:$PATH" \
+			PREFIX="$prefix" \
+			SHA_TAG="sha-abc1234-backfill-2026-10-03" \
+			RELEASE_TAG="" \
+			BACKFILL_TAG="2026-10-03" \
+			MOCK_DOCKER_LOG="$docker_log" \
+			bash "$merge_script" 2>"$TEST_TMP/merge_${target}_bf.err" || rc=$?
+		assert_eq "0" "$rc" "$step_name should succeed in backfill mode"
+		grep -Fq -- "-t ${prefix}:2026-10-03 " "$docker_log" \
+			|| fail "$step_name backfill must tag ${prefix}:2026-10-03"
+		if grep -Fq "${prefix}:latest" "$docker_log"; then
+			fail "$step_name backfill must not tag or overwrite ${prefix}:latest"
+		fi
+		grep -Fq "${prefix}:sha-abc1234-backfill-2026-10-03-amd64 ${prefix}:sha-abc1234-backfill-2026-10-03-arm64" "$docker_log" \
+			|| fail "$step_name backfill must merge backfill-scoped amd64 and arm64 manifests"
+
+		# Negative: BACKFILL_TAG=latest fails closed before invoking docker buildx imagetools
+		: > "$docker_log"
+		rc=0
+		PATH="$merge_bin:$PATH" \
+			PREFIX="$prefix" \
+			SHA_TAG="sha-abc1234-backfill-latest" \
+			RELEASE_TAG="" \
+			BACKFILL_TAG="latest" \
+			MOCK_DOCKER_LOG="$docker_log" \
+			bash "$merge_script" 2>"$TEST_TMP/merge_${target}_latest.err" || rc=$?
+		assert_eq "1" "$rc" "$step_name must fail closed if BACKFILL_TAG=latest"
+		[ ! -s "$docker_log" ] || fail "$step_name must not call docker when BACKFILL_TAG=latest"
+		grep -Fq 'must not overwrite :latest' "$TEST_TMP/merge_${target}_latest.err" \
+			|| fail "$step_name BACKFILL_TAG=latest must explain :latest protection"
+
+		# Boundary: normal main push (empty BACKFILL_TAG, empty RELEASE_TAG) publishes :latest
+		: > "$docker_log"
+		rc=0
+		PATH="$merge_bin:$PATH" \
+			PREFIX="$prefix" \
+			SHA_TAG="sha-abc1234" \
+			RELEASE_TAG="" \
+			BACKFILL_TAG="" \
+			MOCK_DOCKER_LOG="$docker_log" \
+			bash "$merge_script" || rc=$?
+		assert_eq "0" "$rc" "$step_name normal main push should succeed"
+		grep -Fq -- "-t ${prefix}:latest " "$docker_log" \
+			|| fail "$step_name normal main push must tag ${prefix}:latest"
+
+		# Boundary: normal tag/release push publishes both :latest and :<release-tag>
+		: > "$docker_log"
+		rc=0
+		PATH="$merge_bin:$PATH" \
+			PREFIX="$prefix" \
+			SHA_TAG="sha-abc1234" \
+			RELEASE_TAG="2026.11.0" \
+			BACKFILL_TAG="" \
+			MOCK_DOCKER_LOG="$docker_log" \
+			bash "$merge_script" || rc=$?
+		assert_eq "0" "$rc" "$step_name normal release push should succeed"
+		grep -Fq -- "-t ${prefix}:latest -t ${prefix}:2026.11.0 " "$docker_log" \
+			|| fail "$step_name normal release push must tag both :latest and :2026.11.0"
+	done
+}
+
 test_ldd_not_found_guard
 test_tiled_wrapper
 test_taskfile_contracts
@@ -895,5 +1344,6 @@ test_trivy_platform_steps_boundaries
 test_dockerfile_tmp_prune_counts_boundaries
 test_release_bom_extraction
 test_notify_result_precedence
+test_build_backfill_and_tag_guards
 
 printf 'PASS: all toolkit unit and boundary tests succeeded\n'
