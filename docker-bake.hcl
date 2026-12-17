@@ -1,4 +1,4 @@
-variable "ASEPRITE_GIT_REF" { default = "v1.3.18.6" }
+variable "ASEPRITE_GIT_REF" { default = "v1.3.18.7" }
 variable "ASEPRITE_IMAGE" { default = "docker-image://ghcr.io/kidthales/aseprite:${ASEPRITE_GIT_REF}-headless" }
 variable "IMAGES_PREFIX" { default = "" }
 variable "IMAGES_TAG" { default = "" }
