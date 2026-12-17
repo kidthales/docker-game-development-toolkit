@@ -20,7 +20,7 @@ Built on **Ubuntu 26.04 LTS (Resolute Raccoon)** with native multi-architecture 
 | **[Tiled](https://github.com/mapeditor/tiled)** | 1.12.2 (`amd64` AppImage) / 1.12.1 (`arm64` apt) | `tiled` | Free (`gdtk`) | 2D tilemap export (JSON, Lua, CSV) via headless Xvfb (`xvfb-run -a`) | GPL-2.0-or-later |
 | **[tile-extruder](https://github.com/sporadic-labs/tile-extruder)** | 2.1.1 | `tile-extruder` | Free (`gdtk`) | Extrudes tile borders to prevent texture bleeding & seams | MIT |
 | **[yaml](https://github.com/eemeli/yaml)** | 2.9.1 | `yaml` | Free (`gdtk`) | Fast YAML-to-JSON and JSON-to-YAML formatting & parsing | Apache-2.0 |
-| **[Aseprite](https://github.com/aseprite/aseprite)** | v1.3.18.6 | `aseprite`, `ase` | Non-Free (`gdtk-non-free`) | Headless sprite slicing, tags export, and sheet packing | EULA (Proprietary) |
+| **[Aseprite](https://github.com/aseprite/aseprite)** | v1.3.18.7 | `aseprite`, `ase` | Non-Free (`gdtk-non-free`) | Headless sprite slicing, tags export, and sheet packing | EULA (Proprietary) |
 
 > [!NOTE]
 > - **Tiled multi-arch packaging**: `linux/amd64` uses the extracted upstream AppImage (`1.12.2`), while `linux/arm64` uses the Ubuntu 26.04 LTS `apt` package (`1.12.1`).
@@ -173,7 +173,7 @@ You can customize build variables by creating a `.env` file in the root director
 ```dotenv
 IMAGES_PREFIX="kidthales/"
 IMAGES_TAG="2026.10.0"
-ASEPRITE_GIT_REF="v1.3.18.6"
+ASEPRITE_GIT_REF="v1.3.18.7"
 PLATFORMS=["linux/amd64", "linux/arm64"]
 ```
 
